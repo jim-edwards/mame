@@ -214,12 +214,41 @@ NIC2/NIC12 - Samsung K4S641632D-TC80 1Mx16-bit x4 Banks (64Mbit) SDRAM
 Note the same basic Samsung DVD chipset was used in many DVD players. For example Hitachi DV-P415U, which appears to be a near identical
 unit with identical chips and near identical VFD (minus 'MP3') compared to the Samsung DVD-N501 but without the NUON features.
 
+
+NUON Memory Map
+---------------
+
+The NUON reaches memory over two buses (see cpu/nuon/aries.cpp for the chip's own map). From VM Labs' NUON architecture
+manual (revision 26) and the N501 firmware; '?' marks what is inferred from the firmware and not yet confirmed on hardware.
+
+Main Bus
+  40000000-407fffff  SDRAM, 8MB (?)               One of NIC2/NIC12. The player's frame buffers end at 4071c000+.
+
+Other Bus
+  80000000-807fffff  System Bus SDRAM, 8MB (?)    The other of NIC2/NIC12. The BIOS is copied to 80785000 and runs there.
+  f0000000-f01fffff  NIC11 flash, 2MB             On the NUON's ROM bus. Layout of the firmware update release:
+                     f0000000  MPE boot code; SDRAM and clock setup at f0000800
+                     f0004200  BIOS loader: copies the BIOS jump table to 80000000 and BIOS 1.3.52 to 80785000
+                     f0030000  NUONROM-DISK directory, with hal (Samsung HAL), pe (VM Labs Presentation Engine),
+                               target (Samsung's player application) and ui.dat (menus)
+
+Not known yet
+  - Which SDRAM chip is on which bus, and the bus widths. The sizes above are the 8MB each chip holds.
+  - How the TMP91C219F and the NUON talk to each other: the NUON's external host interface (Communication Bus id 72),
+    a serial link, or through NIC7.
+  - What NIC7 (KS999F "Sally") does. The Aries 2 ROM bus needs external latches for its 24-bit address, which a CPLD
+    could provide.
+  - Where the KS24C021 EEPROM is wired. The NUON firmware's HAL reads and writes it (NVREAD/NVWRITE), so it is
+    probably on the NUON's serial peripheral bus or a NUON GPIO.
+  - The TMP91C219F's map beyond its flash at fc0000: the servo DSP (SIC1), the NUON link, the front panel micro.
+  - The NUON's instruction ROM (its boot loader) and MPE 0's 16KB data ROM are not dumped.
+
 *************************************************************************/
 
 
 #include "emu.h"
 
-#include "cpu/nuon/nuon.h"
+#include "cpu/nuon/aries.h"
 #include "cpu/tlcs900/tmp95c061.h"
 #include "cpu/upd78k/upd78k0.h"
 
@@ -235,17 +264,21 @@ class n5xx_state : public driver_device
 public:
 	n5xx_state(const machine_config &mconfig, device_type type, const char *tag) :
 		driver_device(mconfig, type, tag),
-		m_maincpu(*this, "maincpu")
+		m_maincpu(*this, "maincpu"),
+		m_nuon(*this, "nuon")
 	{ }
 
 	void n501(machine_config &config);
 
 private:
 	required_device<cpu_device> m_maincpu;
+	required_device<nuon_aries2_device> m_nuon;
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
 	void main_map(address_map &map) ATTR_COLD;
+	void nuon_main_map(address_map &map) ATTR_COLD;
+	void nuon_other_map(address_map &map) ATTR_COLD;
 };
 
 uint32_t n5xx_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
@@ -256,6 +289,17 @@ uint32_t n5xx_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, 
 void n5xx_state::main_map(address_map &map)
 {
 	map(0xfc0000, 0xffffff).rom().region("maincpu", 0);
+}
+
+void n5xx_state::nuon_main_map(address_map &map)
+{
+	map(0x40000000, 0x407fffff).ram(); // SDRAM, see the memory map above
+}
+
+void n5xx_state::nuon_other_map(address_map &map)
+{
+	map(0x80000000, 0x807fffff).ram(); // System Bus SDRAM
+	map(0xf0000000, 0xf01fffff).rom().region("nuon", 0); // AT49BV1614 flash on the ROM bus
 }
 
 
@@ -286,7 +330,9 @@ void n5xx_state::n501(machine_config &config)
 	screen.set_visarea(0, 640-1, 0, 480-1);
 	screen.set_screen_update(FUNC(n5xx_state::screen_update));
 
-	// NUON(config, "nuon", 108_MHz_XTAL); // ARIES 2.1, internally divided by 2
+	NUON_ARIES2(config, m_nuon, 108_MHz_XTAL); // ARIES 2.1, internally divided by 2
+	m_nuon->set_addrmap(nuon_aries2_device::AS_MAIN_BUS, &n5xx_state::nuon_main_map);
+	m_nuon->set_addrmap(nuon_aries2_device::AS_OTHER_BUS, &n5xx_state::nuon_other_map);
 
 	UPD78053(config, "upd", 5_MHz_XTAL); // actually uPD78F0233
 
@@ -311,7 +357,7 @@ ROM_START( n501 )
 	ROM_REGION( 0x40000, "maincpu", 0 )
 	ROM_LOAD( "dvd-n501_xaa_ver1.2.mic2", 0x00000, 0x40000, CRC(7308046b) SHA1(c33a77aa12908a9506495a67488349f536eee0b9) )
 
-	ROM_REGION( 0x200000, "nuon", 0 )
+	ROM_REGION32_BE( 0x200000, "nuon", 0 )
 	ROM_LOAD( "dvd-n501_xaa_ver1.2.nic11", 0x000000, 0x200000, CRC(0285411e) SHA1(cd8c1c210c3c15a2d88e508792c5fa58257aee43) )
 
 	ROM_REGION( 0x6000, "upd", ROMREGION_ERASE00 )
