@@ -209,10 +209,8 @@ void tmp91c219_device::internal_mem(address_map &map)
 			NAME([this] (offs_t offset, uint8_t data) { inte_w(offset + INTETC01, data); }));
 	map(0x0000ae, 0x0000af).rw(FUNC(tmp91c219_device::mvec_r), FUNC(tmp91c219_device::mvec_w));
 
-	map(0x0000c0, 0x0000c3).rw(FUNC(tmp91c219_device::bcs_r), FUNC(tmp91c219_device::bcs_w));
-	map(0x0000c7, 0x0000c7).lrw8(
-			NAME([this] () { return bcs_r(7); }),
-			NAME([this] (uint8_t data) { bcs_w(7, data); }));
+	map(0x0000c0, 0x0000c3).w(FUNC(tmp91c219_device::bcs_w));
+	map(0x0000c7, 0x0000c7).lw8(NAME([this] (uint8_t data) { bcs_w(7, data); }));
 	map(0x0000c8, 0x0000cf).rw(FUNC(tmp91c219_device::msar_r), FUNC(tmp91c219_device::msar_w));
 
 	map(0x0000e0, 0x0000e2).rw(FUNC(tmp91c219_device::syscr_r), FUNC(tmp91c219_device::syscr_w));
@@ -344,7 +342,9 @@ void tmp91c219_device::device_reset()
 	m_mvec[0] = m_mvec[1] = 0xff;
 	m_intwd_pending = false;
 
+	// CS2 starts enabled over the whole 16MB, so the program can be fetched
 	std::fill(std::begin(m_bcs), std::end(m_bcs), 0x00);
+	m_bcs[2] = 0x80;
 	std::fill(std::begin(m_msar), std::end(m_msar), 0xff);
 
 	// the clock gear starts at fc/16
@@ -531,11 +531,6 @@ void tmp91c219_device::mvec_w(offs_t offset, uint8_t data)
 //**************************************************************************
 //  CHIP SELECT/WAIT CONTROLLER, CLOCK GEAR
 //**************************************************************************
-
-uint8_t tmp91c219_device::bcs_r(offs_t offset)
-{
-	return m_bcs[offset];
-}
 
 void tmp91c219_device::bcs_w(offs_t offset, uint8_t data)
 {
