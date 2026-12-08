@@ -1,0 +1,150 @@
+// license:BSD-3-Clause
+// copyright-holders:James Edwards
+/*
+    VM Labs NUON media processor, Aries 2 (Motorola MMP-L3C)
+
+    The MPEs see one 32-bit byte address space, but each part of it is
+    reached through one of two buses:
+
+      Address            Main  Other  Contents
+      20000000-2fffffff   x     x     MPE local memory, 8 Mbytes per MPE
+                                      (MPE n at 20000000 + n * 00800000)
+      40000000-7fffffff   x           Main Bus SDRAM (media memory)
+      80000000-8fffffff         x     System Bus SDRAM
+      90000000-9fffffff         x     System Bus ROM / SRAM 0
+      a0000000-afffffff         x     System Bus ROM / SRAM 1
+      f0000000-f0ffffff         x     ROM bus (boot flash)
+      fff00000-ffffffff         x     Other Bus IO
+
+    What is fitted in the SDRAM, ROM and SRAM areas depends on the board;
+    the driver maps it.  The MPEs run at half the input clock (54 MHz from
+    a 108 MHz crystal).  Aries 1 and 2 give MPE 0 8K of data RAM, 8K of
+    instruction RAM and a 16K data ROM, and MPEs 1-3 4K of each; MPEs 0 and
+    3 have cache tag RAM.
+
+    Revisions: Oz (MMP-L3A) was the prototype, Aries 1 (MMP-L3B) the
+    first production chip and Aries 2 (MMP-L3C) its successor, with
+    System Bus SDRAM, 4-bank Main Bus SDRAM, a separable I2C slave and a
+    list of fixes.  Players also carry metal revisions such as Aries 2.1,
+    which VM Labs' manual does not describe.  Aries 3 is a different chip:
+    a PLL from 27 MHz, MPEs at 54 or 108 MHz, much more MPE RAM in place
+    of the data ROM, a second audio PLL, two more I2S outputs, two serial
+    ports and a glueless ROM bus.  It would be its own device type,
+    sharing the MPEs.
+
+    TODO:
+    - the Communication Bus and the units on it: video output (id 65),
+      video input (66), audio (67), debug (68), miscellaneous IO (69),
+      ROM bus (70), DMA controller (71), external host (72), BDU (73),
+      coded data interface (74) and serial peripheral bus (75)
+    - Main Bus and Other Bus DMA
+    - what the Other Bus IO area holds
+    - the boot: MPE 0 starts in its instruction ROM and the others halted
+      (configa's reset field on an N501); what sets the top bits of
+      mpectl that MPE 0's boot loader tests is not known
+    - the version number, 02 for Aries 2, in the top byte of the host
+      interrupt control register
+    - the Aries 2 bugs that software can see (VM Labs' MMP-L3C bug list)
+*/
+
+#include "emu.h"
+#include "aries.h"
+
+#define LOG_UNMAPPED (1U << 1)
+
+#define VERBOSE 0
+#include "logmacro.h"
+
+#define LOGUNMAPPED(...) LOGMASKED(LOG_UNMAPPED, __VA_ARGS__)
+
+
+DEFINE_DEVICE_TYPE(NUON_ARIES2, nuon_aries2_device, "nuon_aries2", "VM Labs NUON Aries 2 (MMP-L3C)")
+
+ROM_START(nuon_aries2)
+	// tables for MPE 0: reciprocal at 0000, sine at 0200, reciprocal square
+	// root at 0604, AC-3 at 0940, MPEG audio at 2ff0
+	ROM_REGION32_BE(0x4000, "mpe0_dtrom", 0)
+	ROM_LOAD("mpe0_dtrom.bin", 0x0000, 0x4000, CRC(2faf1c47) SHA1(9348633ce32fbbe2f2691722b4e0b3e548a4ce8c))
+
+	// boot loader for MPE 0: with mpectl's top four bits clear it jumps to
+	// the flash at f0000000, otherwise it copies data ROM 0000-093f into
+	// instruction RAM and runs it
+	ROM_REGION32_BE(0x80, "mpe0_irom", 0)
+	ROM_LOAD("mpe0_irom.bin", 0x00, 0x80, CRC(2a906ed2) SHA1(513439918a1bafaaedb4aebff547cf8b3f9e2910))
+ROM_END
+
+nuon_aries2_device::nuon_aries2_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
+	: device_t(mconfig, NUON_ARIES2, tag, owner, clock)
+	, device_memory_interface(mconfig, *this)
+	, m_main_bus_config("main_bus", ENDIANNESS_BIG, 32, 32, 0, address_map_constructor(FUNC(nuon_aries2_device::main_bus_map), this))
+	, m_other_bus_config("other_bus", ENDIANNESS_BIG, 32, 32, 0, address_map_constructor(FUNC(nuon_aries2_device::other_bus_map), this))
+	, m_mpe(*this, "mpe%u", 0U)
+{
+}
+
+const tiny_rom_entry *nuon_aries2_device::device_rom_region() const
+{
+	return ROM_NAME(nuon_aries2);
+}
+
+device_memory_interface::space_config_vector nuon_aries2_device::memory_space_config() const
+{
+	return space_config_vector{
+		std::make_pair(AS_MAIN_BUS, &m_main_bus_config),
+		std::make_pair(AS_OTHER_BUS, &m_other_bus_config) };
+}
+
+void nuon_aries2_device::device_add_mconfig(machine_config &config)
+{
+	for (int i = 0; i < 4; i++)
+		NUON_MPE(config, m_mpe[i], DERIVED_CLOCK(1, 2));
+
+	m_mpe[0]->set_memory(0x2000, 0x2000, 0x400);
+	m_mpe[0]->set_data_rom("^mpe0_dtrom", 0x4000);
+	m_mpe[0]->set_instruction_rom("^mpe0_irom", 0x80);
+	m_mpe[1]->set_memory(0x1000, 0x1000, 0);
+	m_mpe[2]->set_memory(0x1000, 0x1000, 0);
+	m_mpe[3]->set_memory(0x1000, 0x1000, 0x200);
+}
+
+void nuon_aries2_device::main_bus_map(address_map &map)
+{
+	map(0x20000000, 0x21ffffff).rw(FUNC(nuon_aries2_device::mpe_r), FUNC(nuon_aries2_device::mpe_w));
+}
+
+void nuon_aries2_device::other_bus_map(address_map &map)
+{
+	map(0x20000000, 0x21ffffff).rw(FUNC(nuon_aries2_device::mpe_r), FUNC(nuon_aries2_device::mpe_w));
+	map(0xfff00000, 0xffffffff).rw(FUNC(nuon_aries2_device::other_io_r), FUNC(nuon_aries2_device::other_io_w));
+}
+
+void nuon_aries2_device::device_start()
+{
+}
+
+void nuon_aries2_device::device_reset()
+{
+}
+
+// MPE n's local memory, as the buses see it at 20000000 + n * 00800000
+u32 nuon_aries2_device::mpe_r(offs_t offset, u32 mem_mask)
+{
+	return m_mpe[BIT(offset, 21, 2)]->space(AS_PROGRAM).read_dword(0x20000000 | ((offset & 0x1fffff) << 2), mem_mask);
+}
+
+void nuon_aries2_device::mpe_w(offs_t offset, u32 data, u32 mem_mask)
+{
+	m_mpe[BIT(offset, 21, 2)]->space(AS_PROGRAM).write_dword(0x20000000 | ((offset & 0x1fffff) << 2), data, mem_mask);
+}
+
+u32 nuon_aries2_device::other_io_r(offs_t offset)
+{
+	if (!machine().side_effects_disabled())
+		LOGUNMAPPED("%s: Other Bus IO %08x read\n", machine().describe_context(), 0xfff00000 + offset * 4);
+	return 0;
+}
+
+void nuon_aries2_device::other_io_w(offs_t offset, u32 data, u32 mem_mask)
+{
+	LOGUNMAPPED("%s: Other Bus IO %08x = %08x & %08x\n", machine().describe_context(), 0xfff00000 + offset * 4, data, mem_mask);
+}
