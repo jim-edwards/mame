@@ -254,9 +254,7 @@ Emulation status of the other chips
   AK4382A           Not emulated. A stereo I2S DAC fed by the NUON's audio interface, hence the stereo speakers.
   PLL1700E (NIC13)  Not emulated. Makes the audio clocks from the 27MHz the NUON outputs on X_VCLK.
   MM1540A           Analogue video output driver; nothing to emulate.
-  TMP91C219F        Stood in for by the TMP95C061, which has its I/O registers at 000000-00007f and no RAM. The
-                    TMP91C219F has 4kB of I/O at 000000-000fff and 2kB of RAM at 001000-0017ff, so the MIC2
-                    program will not run until the TMP91C219F has its own device.
+  TMP91C219F        TMP91C219. Only its flash is mapped so far.
   uPD78F0233        Stood in for by the uPD78053; its internal flash is not dumped.
   KS999F, S5L1462A, S5L1454A  Not emulated.
 
@@ -266,7 +264,7 @@ Emulation status of the other chips
 #include "emu.h"
 
 #include "cpu/nuon/aries.h"
-#include "cpu/tlcs900/tmp95c061.h"
+#include "cpu/tlcs900/tmp91c219.h"
 #include "cpu/upd78k/upd78k0.h"
 #include "machine/i2cmem.h"
 
@@ -289,7 +287,7 @@ public:
 	void n501(machine_config &config);
 
 private:
-	required_device<cpu_device> m_maincpu;
+	required_device<tmp91c219_device> m_maincpu;
 	required_device<nuon_aries2_device> m_nuon;
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
@@ -337,7 +335,8 @@ INPUT_PORTS_END
 void n5xx_state::n501(machine_config &config)
 {
 	// basic machine hardware
-	TMP95C061(config, m_maincpu, 20_MHz_XTAL); // actually TMP91C219F
+	TMP91C219(config, m_maincpu, 20_MHz_XTAL);
+	m_maincpu->set_am8_16(1); // 8-bit bus to the MIC2 flash
 	m_maincpu->set_addrmap(AS_PROGRAM, &n5xx_state::main_map);
 
 	// video hardware
