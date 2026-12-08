@@ -91,7 +91,6 @@ private:
 	uint8_t mvec_r(offs_t offset);
 	void mvec_w(offs_t offset, uint8_t data);
 
-	uint8_t bcs_r(offs_t offset);
 	void bcs_w(offs_t offset, uint8_t data);
 	uint8_t msar_r(offs_t offset);
 	void msar_w(offs_t offset, uint8_t data);
