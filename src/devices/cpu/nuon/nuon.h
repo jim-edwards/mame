@@ -1,7 +1,12 @@
 // license:BSD-3-Clause
-// copyright-holders:Ryan Holtz
+// copyright-holders:Ryan Holtz, Jim Edwards
 /*
-    VM Labs Aries 3 "NUON Multi-Media Architecture" simulator
+    VM Labs NUON Media Processing Element (MPE)
+
+    One of the four processors in a NUON chip (see aries.h).  An MPE
+    executes only from its own local memory; it reaches the rest of the
+    system by DMA over the Main Bus and the Other Bus, and talks to the
+    other units over the Communication Bus.
 
     - Changelist -
       10 Mar. 2018
@@ -13,58 +18,58 @@
 
 #pragma once
 
-//**************************************************************************
-//  TYPE DEFINITIONS
-//**************************************************************************
-
-class nuon_device : public cpu_device
+class nuon_mpe_device : public cpu_device
 {
 public:
-	nuon_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+	nuon_mpe_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+
+	// configuration: local memory sizes in bytes (0 for none), and the
+	// region holding the data ROM for an MPE that has one
+	void set_memory(u32 dtram, u32 iram, u32 tags) { m_dtram_size = dtram; m_iram_size = iram; m_tag_size = tags; }
+	template <typename T> void set_data_rom(T &&tag) { m_dtrom.set_tag(std::forward<T>(tag)); }
 
 protected:
-	// device-level overrides
+	// device_t implementation
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
 
-	// device_execute_interface overrides
-	virtual uint32_t execute_min_cycles() const noexcept override;
-	virtual uint32_t execute_max_cycles() const noexcept override;
+	// device_execute_interface implementation
+	virtual uint32_t execute_min_cycles() const noexcept override { return 1; }
+	virtual uint32_t execute_max_cycles() const noexcept override { return 1; }
 	virtual void execute_run() override;
-	virtual void execute_set_input(int inputnum, int state) override;
 
-	// device_memory_interface overrides
+	// device_memory_interface implementation
 	virtual space_config_vector memory_space_config() const override;
 
-	// device_disasm_interface overrides
+	// device_disasm_interface implementation
 	virtual std::unique_ptr<util::disasm_interface> create_disassembler() override;
 
-	// device_state_interface overrides
-	virtual void state_string_export(const device_state_entry &entry, std::string &str) const override;
+private:
+	void local_map(address_map &map) ATTR_COLD;
 
-	// utility functions
-	void unimplemented_opcode(uint32_t op);
+	u32 ctlreg_r(offs_t offset);
+	void ctlreg_w(offs_t offset, u32 data, u32 mem_mask = ~0);
 
-	struct mpe_t
-	{
-		// address spaces
-		const address_space_config m_program_config;
-		address_space *m_program;
+	address_space_config m_program_config;
+	optional_memory_region m_dtrom;
 
-		// registers
-		uint32_t m_pc;
-	};
-
-	const address_space_config m_program_configs[4];
-	address_space *m_program[4];
+	u32 m_dtram_size;
+	u32 m_iram_size;
+	u32 m_tag_size;
 
 	// registers
-	uint32_t m_pc[4];
+	u32 m_pc;
+	u32 m_r[32];
+	u32 m_rz, m_rzi1, m_rzi2;
+	u32 m_rc0, m_rc1;
+	u32 m_rx, m_ry, m_ru, m_rv;
+	u32 m_sp;
+	u32 m_cc;
+	u32 m_ctlreg[0x100];
 
-	// other internal states
 	int m_icount;
 };
 
-DECLARE_DEVICE_TYPE(NUON,   nuon_device)
+DECLARE_DEVICE_TYPE(NUON_MPE, nuon_mpe_device)
 
-#endif /* MAME_CPU_NUON_NUON_H */
+#endif // MAME_CPU_NUON_NUON_H
