@@ -219,43 +219,75 @@ NUON Memory Map
 ---------------
 
 The NUON reaches memory over two buses (see cpu/nuon/aries.cpp for the chip's own map). From VM Labs' NUON architecture
-manual (revision 26) and the N501 firmware; '?' marks what is inferred from the firmware and not yet confirmed on hardware.
+manual (revision 26), the N501 service manual's schematics (AH68-00885A, May 2001) and the N501 firmware.
 
 Main Bus
-  40000000-407fffff  SDRAM, 8MB (?)               One of NIC2/NIC12. The player's frame buffers end at 4071c000+.
+  40000000-407fffff  NIC12 SDRAM, 8MB, 16-bit   On the NUON's SDRAM pins (X_SD_*). Its second chip select is unused.
 
-Other Bus
-  80000000-807fffff  System Bus SDRAM, 8MB (?)    The other of NIC2/NIC12. The BIOS is copied to 80785000 and runs there.
-  f0000000-f01fffff  NIC11 flash, 2MB             On the NUON's ROM bus. Layout of the firmware update release:
+Other Bus (System Bus)
+  80000000-807fffff  NIC2 SDRAM, 8MB, 16-bit    On the System Bus pins (SYS_D0-15, SYS_A2-17, SYSRAS, SYSCAS).
+                                                The BIOS is copied to 80785000 and runs there.
+  90000000-90ffffff  NIC7 (KS999F "Sally")      On general purpose chip select 0. Registers at SYS_A2-A6 and SYS_A23,
+                                                data on SYS_D16-23. See below.
+  a0000000-a0ffffff  nothing                    Chip select 1 only goes to a test point.
+  f0000000-f0ffffff  NIC11 flash, 2MB           On the NUON's ROM bus, an 8-bit multiplexed bus: three 74VHC574
+                                                (NIC8-10) latch A0-A20 off the data lines, so the flash repeats
+                                                every 2MB. It is in byte mode and its WE is connected, so the NUON
+                                                can program it. Layout of the firmware update release:
                      f0000000  MPE boot code; SDRAM and clock setup at f0000800
                      f0004200  BIOS loader: copies the BIOS jump table to 80000000 and BIOS 1.3.52 to 80785000
                      f0030000  NUONROM-DISK directory, with hal (Samsung HAL), pe (VM Labs Presentation Engine),
                                target (Samsung's player application) and ui.dat (menus)
 
+Other NUON connections
+  - GPIO 2 and 3 (the Serial Peripheral Bus, an I2C master) drive SCL and SDA to the KS24C021 EEPROM (address A0,
+    write enabled) and the SAA7128H video encoder.
+  - The coded data interface takes the disc's data from the S5L1454 (SIC1): CVDATA0-7, CVCLK (STROBE), CVREQ
+    (REQUEST) and CVENAB (DACK).
+  - The controller ports (CP_CLK, CP_DOUT1/2, CP_DIN1/2) go through a 74HC244 (JIC2), enabled by CP_ENA_B.
+  - The audio interface drives SDAT0-2, SBCLK, SWCLK and SPDIF to the AK4382A and the digital outputs. The PLL1700
+    (NIC13) makes the audio master clock.
+  - GPIO 0 and 1 come from Sally's GP_IO0/1.
+
+Sally (NIC7)
+  Bridges the NUON's System Bus to two clocked serial links with request lines:
+  - TXD0, RXD0, SCLK0, SRQ0, RRQ0 to the TMP91C219F's serial channel 0. RRQ0 is its INT1; it drives SRQ0 on P71.
+  - TXD, RXD, SCLK, SRQ, RRQ to the uPD780232 front controller (FIC1) on the jack board: its serial interface 1
+    (P25-P27), with SRQ on P24/BUSY and RRQ on INTP1.
+  It also carries some of the disc interface's control lines (TOS, SEL_CDI, DTER, CA_REQ, CAS_DATA). Its registers
+  and protocol are not known yet.
+
+Host CPU (TMP91C219F) memory map
+  Its external bus is 8 bits wide with 20 address lines, A0-A19. The MIC2 program sets up these chip selects:
+  000000-000fff  internal I/O
+  001000-0017ff  internal RAM
+  400000-7fffff  CS3: the S5L1454 (SIC1) host port. A0 picks the index (even) or data (odd) register; the program
+                 uses 500000-500001. 1+N waits from DSPWAIT.
+  f80000-ffffff  CS2: MIC2 flash, 256KB, read only (its PGM pin is tied high)
+  P83-P85 talk to the KA1462 RF amplifier (RFDATA, STB, RFCLK); AN0-AN3 read SENSE, SLOCK, MIRR and RFO.
+  The DSP's interrupt (DSPIRQ) most likely reaches INT0, which the program sets up on a falling edge.
+
+Reset
+  The front controller drives MRST (P35), which resets the TMP91C219F and Sally and goes to the NUON's reset logic.
+
 Not known yet
-  - Which SDRAM chip is on which bus, and the bus widths. The sizes above are the 8MB each chip holds.
-  - How the TMP91C219F and the NUON talk to each other: the NUON's external host interface (Communication Bus id 72),
-    a serial link, or through NIC7.
-  - What NIC7 (KS999F "Sally") does. The Aries 2 ROM bus needs external latches for its 24-bit address, which a CPLD
-    could provide.
-  - Where the KS24C021 EEPROM is wired. The NUON firmware's HAL reads and writes it (NVREAD/NVWRITE), so it is
-    probably on the NUON's serial peripheral bus or a NUON GPIO.
-  - The TMP91C219F's map beyond its flash at fc0000: the servo DSP (SIC1), the NUON link, the front panel micro.
+  - Sally's registers and the protocol on its serial links.
+  - The S5L1454's registers.
   - The NUON's instruction ROM (its boot loader) and MPE 0's 16KB data ROM are not dumped.
 
 
 Emulation status of the other chips
 -----------------------------------
 
-  KS24C021 (NIC5)   I2C_24C02, loaded with the dumped contents. Not yet connected: the NUON's Serial Peripheral Bus
-                    is an I2C master on GPIO 2 (SCL) and 3 (SDA), which makes it the likely host.
+  KS24C021 (NIC5)   I2C_24C02, loaded with the dumped contents. Not connected until the NUON's GPIOs are emulated.
   SAA7128H (VIC1)   Not emulated. It turns the NUON's CCIR 656 output into analogue video and is set up over I2C.
                     The screen uses CCIR 601 NTSC timing (13.5MHz, 858 x 525, 720 x 480 visible), as the XAA unit is NTSC.
-  AK4382A           Not emulated. A stereo I2S DAC fed by the NUON's audio interface, hence the stereo speakers.
+  AK4382A           Not emulated. A stereo I2S DAC fed by the NUON's audio interface, hence the stereo speakers. The front
+                    controller sets it up over its 3-wire interface (CS1, CCLK, CDTI) and drives its mute and reset.
   PLL1700E (NIC13)  Not emulated. Makes the audio clocks from the 27MHz the NUON outputs on X_VCLK.
   MM1540A           Analogue video output driver; nothing to emulate.
-  TMP91C219F        TMP91C219. Only its flash is mapped so far.
-  uPD78F0233        Stood in for by the uPD78053; its internal flash is not dumped.
+  TMP91C219F        TMP91C219, running the MIC2 program. Sally and SIC1 are logged stubs.
+  uPD78F0233        The schematic calls it a uPD780232. Stood in for by the uPD78053; its internal flash is not dumped.
   KS999F, S5L1462A, S5L1454A  Not emulated.
 
 *************************************************************************/
@@ -271,6 +303,9 @@ Emulation status of the other chips
 #include "screen.h"
 #include "softlist_dev.h"
 #include "speaker.h"
+
+#define VERBOSE (0)
+#include "logmacro.h"
 
 
 namespace {
@@ -292,30 +327,75 @@ private:
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
+	uint8_t sic1_r(offs_t offset);
+	void sic1_w(offs_t offset, uint8_t data);
+	uint32_t sally_r(offs_t offset, uint32_t mem_mask);
+	void sally_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+
 	void main_map(address_map &map) ATTR_COLD;
 	void nuon_main_map(address_map &map) ATTR_COLD;
 	void nuon_other_map(address_map &map) ATTR_COLD;
+
+	virtual void machine_start() override ATTR_COLD;
+
+	uint8_t m_sic1_index = 0;
 };
+
+void n5xx_state::machine_start()
+{
+	save_item(NAME(m_sic1_index));
+}
 
 uint32_t n5xx_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
 	return 0;
 }
 
+// TODO: the S5L1454's registers are not known; this only logs what the host does with them
+uint8_t n5xx_state::sic1_r(offs_t offset)
+{
+	if (!machine().side_effects_disabled())
+		LOG("%s: SIC1 %s read\n", machine().describe_context(), BIT(offset, 0) ? util::string_format("register %02x", m_sic1_index) : "index");
+	return 0;
+}
+
+void n5xx_state::sic1_w(offs_t offset, uint8_t data)
+{
+	if (BIT(offset, 0))
+		LOG("%s: SIC1 register %02x = %02x\n", machine().describe_context(), m_sic1_index, data);
+	else
+		m_sic1_index = data;
+}
+
+// TODO: Sally's registers are not known; this only logs what the NUON does with them
+uint32_t n5xx_state::sally_r(offs_t offset, uint32_t mem_mask)
+{
+	if (!machine().side_effects_disabled())
+		LOG("%s: Sally register %02x%s read (%08x)\n", machine().describe_context(), BIT(offset, 0, 5), BIT(offset, 21) ? " (A23)" : "", mem_mask);
+	return 0;
+}
+
+void n5xx_state::sally_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	LOG("%s: Sally register %02x%s = %08x (%08x)\n", machine().describe_context(), BIT(offset, 0, 5), BIT(offset, 21) ? " (A23)" : "", data, mem_mask);
+}
+
 void n5xx_state::main_map(address_map &map)
 {
-	map(0xfc0000, 0xffffff).rom().region("maincpu", 0);
+	map(0x400000, 0x7fffff).rw(FUNC(n5xx_state::sic1_r), FUNC(n5xx_state::sic1_w)); // CS3, A0 picks index or data
+	map(0xf80000, 0xfbffff).mirror(0x040000).rom().region("maincpu", 0); // CS2, the flash twice
 }
 
 void n5xx_state::nuon_main_map(address_map &map)
 {
-	map(0x40000000, 0x407fffff).ram(); // SDRAM, see the memory map above
+	map(0x40000000, 0x407fffff).ram(); // NIC12 SDRAM
 }
 
 void n5xx_state::nuon_other_map(address_map &map)
 {
-	map(0x80000000, 0x807fffff).ram(); // System Bus SDRAM
-	map(0xf0000000, 0xf01fffff).rom().region("nuon", 0); // AT49BV1614 flash on the ROM bus
+	map(0x80000000, 0x807fffff).ram(); // NIC2 SDRAM
+	map(0x90000000, 0x90ffffff).rw(FUNC(n5xx_state::sally_r), FUNC(n5xx_state::sally_w)); // NIC7, chip select 0
+	map(0xf0000000, 0xf01fffff).mirror(0x00e00000).rom().region("nuon", 0); // NIC11 flash on the ROM bus, A0-A20 latched
 }
 
 
@@ -350,7 +430,7 @@ void n5xx_state::n501(machine_config &config)
 
 	UPD78053(config, "upd", 5_MHz_XTAL); // actually uPD78F0233
 
-	I2C_24C02(config, "ks24c021"); // TODO: connect, probably to the NUON's Serial Peripheral Bus
+	I2C_24C02(config, "ks24c021"); // TODO: connect to the NUON's GPIO 2 (SCL) and 3 (SDA)
 
 	// MM1540A
 
