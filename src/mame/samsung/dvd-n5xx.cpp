@@ -243,6 +243,23 @@ Not known yet
   - The TMP91C219F's map beyond its flash at fc0000: the servo DSP (SIC1), the NUON link, the front panel micro.
   - The NUON's instruction ROM (its boot loader) and MPE 0's 16KB data ROM are not dumped.
 
+
+Emulation status of the other chips
+-----------------------------------
+
+  KS24C021 (NIC5)   I2C_24C02, loaded with the dumped contents. Not yet connected: the NUON's Serial Peripheral Bus
+                    is an I2C master on GPIO 2 (SCL) and 3 (SDA), which makes it the likely host.
+  SAA7128H (VIC1)   Not emulated. It turns the NUON's CCIR 656 output into analogue video and is set up over I2C.
+                    The screen uses CCIR 601 NTSC timing (13.5MHz, 858 x 525, 720 x 480 visible), as the XAA unit is NTSC.
+  AK4382A           Not emulated. A stereo I2S DAC fed by the NUON's audio interface, hence the stereo speakers.
+  PLL1700E (NIC13)  Not emulated. Makes the audio clocks from the 27MHz the NUON outputs on X_VCLK.
+  MM1540A           Analogue video output driver; nothing to emulate.
+  TMP91C219F        Stood in for by the TMP95C061, which has its I/O registers at 000000-00007f and no RAM. The
+                    TMP91C219F has 4kB of I/O at 000000-000fff and 2kB of RAM at 001000-0017ff, so the MIC2
+                    program will not run until the TMP91C219F has its own device.
+  uPD78F0233        Stood in for by the uPD78053; its internal flash is not dumped.
+  KS999F, S5L1462A, S5L1454A  Not emulated.
+
 *************************************************************************/
 
 
@@ -251,6 +268,7 @@ Not known yet
 #include "cpu/nuon/aries.h"
 #include "cpu/tlcs900/tmp95c061.h"
 #include "cpu/upd78k/upd78k0.h"
+#include "machine/i2cmem.h"
 
 #include "screen.h"
 #include "softlist_dev.h"
@@ -323,11 +341,8 @@ void n5xx_state::n501(machine_config &config)
 	m_maincpu->set_addrmap(AS_PROGRAM, &n5xx_state::main_map);
 
 	// video hardware
-	screen_device &screen(SCREEN(config, "screen")); // TODO: all wrong
-	screen.set_refresh_hz(60);
-	screen.set_vblank_time(ATTOSECONDS_IN_USEC(0));
-	screen.set_size(640, 480);
-	screen.set_visarea(0, 640-1, 0, 480-1);
+	screen_device &screen(SCREEN(config, "screen")); // TODO: timing should come from the NUON's video output unit
+	screen.set_raw(108_MHz_XTAL / 8, 858, 0, 720, 525, 0, 480); // CCIR 601 NTSC, one frame of two interlaced fields
 	screen.set_screen_update(FUNC(n5xx_state::screen_update));
 
 	NUON_ARIES2(config, m_nuon, 108_MHz_XTAL); // ARIES 2.1, internally divided by 2
@@ -335,6 +350,8 @@ void n5xx_state::n501(machine_config &config)
 	m_nuon->set_addrmap(nuon_aries2_device::AS_OTHER_BUS, &n5xx_state::nuon_other_map);
 
 	UPD78053(config, "upd", 5_MHz_XTAL); // actually uPD78F0233
+
+	I2C_24C02(config, "ks24c021"); // TODO: connect, probably to the NUON's Serial Peripheral Bus
 
 	// MM1540A
 
@@ -345,9 +362,9 @@ void n5xx_state::n501(machine_config &config)
 	// S5L1454A01-Q0
 
 	// sound hardware
-	SPEAKER(config, "mono").front_center();
+	SPEAKER(config, "speaker", 2).front();
 
-	// AK4382A
+	// AK4382A, fed over I2S by the NUON's audio interface
 
 	SOFTWARE_LIST(config, "dvd_list").set_original("nuon");
 }
