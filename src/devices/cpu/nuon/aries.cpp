@@ -1,7 +1,7 @@
 // license:BSD-3-Clause
 // copyright-holders:Jim Edwards
 /*
-    VM Labs NUON media processor, Aries 2 (Motorola MMP-L3)
+    VM Labs NUON media processor, Aries 2 (Motorola MMP-L3C)
 
     The MPEs see one 32-bit byte address space, but each part of it is
     reached through one of two buses:
@@ -22,6 +22,16 @@
     instruction RAM and a 16K data ROM, and MPEs 1-3 4K of each; MPEs 0 and
     3 have cache tag RAM.
 
+    Revisions: Oz (MMP-L3A) was the prototype, Aries 1 (MMP-L3B) the
+    first production chip and Aries 2 (MMP-L3C) its successor, with
+    System Bus SDRAM, 4-bank Main Bus SDRAM, a separable I2C slave and a
+    list of fixes.  Players also carry metal revisions such as Aries 2.1,
+    which VM Labs' manual does not describe.  Aries 3 is a different chip:
+    a PLL from 27 MHz, MPEs at 54 or 108 MHz, much more MPE RAM in place
+    of the data ROM, a second audio PLL, two more I2S outputs, two serial
+    ports and a glueless ROM bus.  It would be its own device type,
+    sharing the MPEs.
+
     TODO:
     - the Communication Bus and the units on it: video output (id 65),
       video input (66), audio (67), debug (68), miscellaneous IO (69),
@@ -30,6 +40,9 @@
     - Main Bus and Other Bus DMA
     - what the Other Bus IO area holds
     - the boot: which MPE starts, from which instruction ROM
+    - the version number, 02 for Aries 2, in the top byte of the host
+      interrupt control register
+    - the Aries 2 bugs that software can see (VM Labs' MMP-L3C bug list)
 */
 
 #include "emu.h"
@@ -43,7 +56,7 @@
 #define LOGUNMAPPED(...) LOGMASKED(LOG_UNMAPPED, __VA_ARGS__)
 
 
-DEFINE_DEVICE_TYPE(NUON_ARIES2, nuon_aries2_device, "nuon_aries2", "VM Labs NUON Aries 2 (MMP-L3)")
+DEFINE_DEVICE_TYPE(NUON_ARIES2, nuon_aries2_device, "nuon_aries2", "VM Labs NUON Aries 2 (MMP-L3C)")
 
 ROM_START(nuon_aries2)
 	// tables for MPE 0: reciprocal at 0000, sine at 0200, reciprocal square

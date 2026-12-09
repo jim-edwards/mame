@@ -1,7 +1,7 @@
 // license:BSD-3-Clause
 // copyright-holders:Jim Edwards
 /*
-    VM Labs NUON media processor, Aries 2 (Motorola MMP-L3)
+    VM Labs NUON media processor, Aries 2 (Motorola MMP-L3C)
 
     Four MPEs (see nuon.h) plus the units they share: two system buses,
     the Communication Bus, video, audio, DMA and miscellaneous IO.
