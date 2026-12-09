@@ -12,7 +12,7 @@
 
       20000000-200fffff  dtrom   data ROM (MPE 0 only on Aries 1 and 2)
       20100000-201fffff  dtram   data RAM
-      20200000-202fffff  irom    instruction ROM
+      20200000-202fffff  irom    instruction ROM (MPE 0 only on Aries 2)
       20300000-203fffff  iram    instruction RAM
       20400000-2047ffff  dtags   data cache tag RAM (MPE 0 and 3)
       20480000-204fffff  itags   instruction cache tag RAM (MPE 0 and 3)
@@ -20,14 +20,16 @@
       20600000-207fffff  reserved
 
     The windows are 1 Mbyte; only the start of each is populated.  How the
-    rest of a window decodes (mirrors or open bus) is not known yet.
+    rest of a window decodes (mirrors or open bus) is mostly not known yet.
+    On an N501, MPE 0's 128-byte instruction ROM repeats through
+    20200000-20207fff, and 20208000-2020ffff reads the same 32K of
+    unknown data on MPEs 0 and 2.  Loads from the instruction ROM, and
+    from past the end of the data ROM or tag RAM, set excepsrc bit 7.
 
     TODO:
     - everything: instruction decode and execution, caches, DMA,
       Communication Bus, interrupts
-    - the instruction ROM: its size and contents are unknown (it seems to
-      hold a small boot loader that copies code from the flash at
-      $f0000000 into instruction RAM)
+    - the instruction ROM can only be read by DMA and instruction fetch
 */
 
 #include "emu.h"
@@ -48,6 +50,9 @@ nuon_mpe_device::nuon_mpe_device(const machine_config &mconfig, const char *tag,
 	: cpu_device(mconfig, NUON_MPE, tag, owner, clock)
 	, m_program_config("program", ENDIANNESS_BIG, 32, 32, 0, address_map_constructor(FUNC(nuon_mpe_device::local_map), this))
 	, m_dtrom(*this, finder_base::DUMMY_TAG)
+	, m_irom(*this, finder_base::DUMMY_TAG)
+	, m_dtrom_size(0)
+	, m_irom_size(0)
 	, m_dtram_size(0)
 	, m_iram_size(0)
 	, m_tag_size(0)
@@ -66,8 +71,12 @@ std::unique_ptr<util::disasm_interface> nuon_mpe_device::create_disassembler()
 
 void nuon_mpe_device::local_map(address_map &map)
 {
-	if (m_dtrom.found())
-		map(0x20000000, 0x20000000 + m_dtrom->bytes() - 1).rom().region(m_dtrom, 0);
+	// the map is built before the region finders resolve, so the sizes
+	// come from the configuration
+	if (m_dtrom_size)
+		map(0x20000000, 0x20000000 + m_dtrom_size - 1).rom().region(m_dtrom, 0);
+	if (m_irom_size)
+		map(0x20200000, 0x20200000 + m_irom_size - 1).mirror(0x7fff & ~(m_irom_size - 1)).rom().region(m_irom, 0);
 	map(0x20100000, 0x20100000 + m_dtram_size - 1).ram();
 	map(0x20300000, 0x20300000 + m_iram_size - 1).ram();
 	if (m_tag_size) {

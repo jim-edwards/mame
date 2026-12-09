@@ -39,7 +39,8 @@
       coded data interface (74) and serial peripheral bus (75)
     - Main Bus and Other Bus DMA
     - what the Other Bus IO area holds
-    - the boot: which MPE starts, from which instruction ROM
+    - the boot: which MPE starts, and what sets the top bits of mpectl
+      that MPE 0's boot loader tests
     - the version number, 02 for Aries 2, in the top byte of the host
       interrupt control register
     - the Aries 2 bugs that software can see (VM Labs' MMP-L3C bug list)
@@ -63,6 +64,12 @@ ROM_START(nuon_aries2)
 	// root at 0604, AC-3 at 0940, MPEG audio at 2ff0
 	ROM_REGION32_BE(0x4000, "mpe0_dtrom", 0)
 	ROM_LOAD("mpe0_dtrom.bin", 0x0000, 0x4000, CRC(2faf1c47) SHA1(9348633ce32fbbe2f2691722b4e0b3e548a4ce8c))
+
+	// boot loader for MPE 0: with mpectl's top four bits clear it jumps to
+	// the flash at f0000000, otherwise it copies data ROM 0000-093f into
+	// instruction RAM and runs it
+	ROM_REGION32_BE(0x80, "mpe0_irom", 0)
+	ROM_LOAD("mpe0_irom.bin", 0x00, 0x80, CRC(2a906ed2) SHA1(513439918a1bafaaedb4aebff547cf8b3f9e2910))
 ROM_END
 
 nuon_aries2_device::nuon_aries2_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
@@ -92,7 +99,8 @@ void nuon_aries2_device::device_add_mconfig(machine_config &config)
 		NUON_MPE(config, m_mpe[i], DERIVED_CLOCK(1, 2));
 
 	m_mpe[0]->set_memory(0x2000, 0x2000, 0x400);
-	m_mpe[0]->set_data_rom("^mpe0_dtrom");
+	m_mpe[0]->set_data_rom("^mpe0_dtrom", 0x4000);
+	m_mpe[0]->set_instruction_rom("^mpe0_irom", 0x80);
 	m_mpe[1]->set_memory(0x1000, 0x1000, 0);
 	m_mpe[2]->set_memory(0x1000, 0x1000, 0);
 	m_mpe[3]->set_memory(0x1000, 0x1000, 0x200);

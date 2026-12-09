@@ -24,9 +24,10 @@ public:
 	nuon_mpe_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
 
 	// configuration: local memory sizes in bytes (0 for none), and the
-	// region holding the data ROM for an MPE that has one
+	// regions holding the data and instruction ROMs for an MPE that has them
 	void set_memory(u32 dtram, u32 iram, u32 tags) { m_dtram_size = dtram; m_iram_size = iram; m_tag_size = tags; }
-	template <typename T> void set_data_rom(T &&tag) { m_dtrom.set_tag(std::forward<T>(tag)); }
+	template <typename T> void set_data_rom(T &&tag, u32 bytes) { m_dtrom.set_tag(std::forward<T>(tag)); m_dtrom_size = bytes; }
+	template <typename T> void set_instruction_rom(T &&tag, u32 bytes) { m_irom.set_tag(std::forward<T>(tag)); m_irom_size = bytes; }
 
 protected:
 	// device_t implementation
@@ -52,7 +53,10 @@ private:
 
 	address_space_config m_program_config;
 	optional_memory_region m_dtrom;
+	optional_memory_region m_irom;
 
+	u32 m_dtrom_size;
+	u32 m_irom_size;
 	u32 m_dtram_size;
 	u32 m_iram_size;
 	u32 m_tag_size;
