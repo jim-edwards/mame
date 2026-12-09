@@ -62,7 +62,7 @@ ROM_START(nuon_aries2)
 	// tables for MPE 0: reciprocal at 0000, sine at 0200, reciprocal square
 	// root at 0604, AC-3 at 0940, MPEG audio at 2ff0
 	ROM_REGION32_BE(0x4000, "mpe0_dtrom", 0)
-	ROM_LOAD("mpe0_dtrom.bin", 0x0000, 0x4000, NO_DUMP)
+	ROM_LOAD("mpe0_dtrom.bin", 0x0000, 0x4000, CRC(2faf1c47) SHA1(9348633ce32fbbe2f2691722b4e0b3e548a4ce8c))
 ROM_END
 
 nuon_aries2_device::nuon_aries2_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
