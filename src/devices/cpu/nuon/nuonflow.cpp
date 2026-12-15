@@ -38,8 +38,13 @@ void nuon_mpe_device::execute_ecu(const unit_op &op, offs_t pc, u32 length)
 	case ECU_RTS:
 		target = m_ctl[CTL_RZ];
 		break;
+	case ECU_RTI1:
+	case ECU_RTI2:
+		// back where the interrupt left off, with its level unmasked
+		target = m_ctl[op.kind == ECU_RTI1 ? CTL_RZI1 : CTL_RZI2];
+		m_ctl[CTL_INTCTL] &= op.kind == ECU_RTI1 ? ~IMASK_HW1 : ~IMASK_HW2;
+		break;
 	default:
-		// rti comes with interrupts
 		unsupported(op);
 		return;
 	}

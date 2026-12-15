@@ -207,6 +207,11 @@ u32 nuon_mpe_device::ctl_read(u16 slot)
 		return 0;
 	case CTL_COMMINFO:
 		return (m_comm_rx_info << 16) | m_comm_tx_info;
+	case CTL_INTCLR:
+	case CTL_INTEN1CLR:
+		return 0;
+	case CTL_INTEN1SET:
+		return m_ctl[CTL_INTEN1];
 	case CTL_MDMACTL:
 	case CTL_ODMACTL:
 		// priority, and the commands still active (the command is taken at
@@ -278,6 +283,28 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 		break;
 	case CTL_COMMINFO:
 		m_comm_tx_info = data & 0xff;
+		break;
+	case CTL_INTSRC:
+		m_ctl[CTL_INTSRC] |= data;
+		break;
+	case CTL_INTCLR:
+		m_ctl[CTL_INTSRC] &= ~data;
+		break;
+	case CTL_INTCTL:
+		// pairs of bits: the upper one sets a mask, the lower one clears it
+		for (int bit = 1; bit < 8; bit += 2)
+		{
+			if (BIT(data, bit - 1))
+				m_ctl[CTL_INTCTL] &= ~(1U << bit);
+			if (BIT(data, bit))
+				m_ctl[CTL_INTCTL] |= 1U << bit;
+		}
+		break;
+	case CTL_INTEN1SET:
+		m_ctl[CTL_INTEN1] |= data;
+		break;
+	case CTL_INTEN1CLR:
+		m_ctl[CTL_INTEN1] &= ~data;
 		break;
 	case CTL_MDMACTL:
 	case CTL_ODMACTL:
@@ -368,7 +395,10 @@ void nuon_mpe_device::comm_transmit()
 	m_comm_tx_failed = false;
 	m_comm_tx_full = true;
 	if (m_comm_send.isnull() || m_comm_send(m_number, m_commctl & 0xff, m_comm_tx, m_comm_tx_info))
+	{
 		m_comm_tx_full = false;
+		m_ctl[CTL_INTSRC] |= INT_COMMXMIT;
+	}
 	else if (!BIT(m_commctl, 13))
 	{
 		m_comm_tx_full = false;
@@ -384,6 +414,7 @@ bool nuon_mpe_device::comm_receive(u8 from, const u32 *packet, u8 info)
 	m_comm_rx_source = from;
 	m_comm_rx_info = info;
 	m_comm_rx_full = true;
+	m_ctl[CTL_INTSRC] |= INT_COMMRECV;
 	return true;
 }
 
@@ -391,6 +422,7 @@ void nuon_mpe_device::dma_done(bool other_bus)
 {
 	if (m_dma_active[other_bus])
 		m_dma_active[other_bus]--;
+	m_ctl[CTL_INTSRC] |= other_bus ? INT_ODMADONE : INT_MDMADONE;
 }
 
 bool nuon_mpe_device::dma_fits(u32 addr) const
@@ -407,7 +439,7 @@ void nuon_mpe_device::raise_exception(u32 bits)
 	if (m_ctl[CTL_EXCEPHALTEN] & bits)
 		m_go = false;
 	else
-		logerror("exception %x at %08x not set to halt; exception interrupts are not emulated\n", bits, m_pc);
+		m_ctl[CTL_INTSRC] |= INT_EXCEPTION;
 }
 
 void nuon_mpe_device::unsupported(const unit_op &op)
@@ -506,8 +538,37 @@ bool nuon_mpe_device::condition(u8 code) const
 	}
 }
 
+// Between instructions, an interrupt that is pending, enabled and not
+// masked jumps to its vector, leaving the address of the next instruction
+// in rzi1 or rzi2 and setting the level's hardware mask; level 2 (the one
+// source inten2sel picks) comes first.  It is five ticks from the interrupt
+// to the handler's first packet (VM Labs' manual gives five as the most,
+// and a software interrupt on an N501 takes that), and none is taken while
+// a taken jump's delay slots run.
+bool nuon_mpe_device::take_interrupt()
+{
+	if (m_branch_slots)
+		return false;
+	u32 const src = m_ctl[CTL_INTSRC], ctl = m_ctl[CTL_INTCTL];
+	int level = 0;
+	if (BIT(src, m_ctl[CTL_INTEN2SEL] & 31) && !(ctl & (IMASK_SW2 | IMASK_HW2)))
+		level = 2;
+	else if ((src & m_ctl[CTL_INTEN1]) && !(ctl & (IMASK_SW1 | IMASK_HW1 | IMASK_HW2)))
+		level = 1;
+	if (!level)
+		return false;
+	m_ctl[level == 2 ? CTL_RZI2 : CTL_RZI1] = m_pc;
+	m_ctl[CTL_INTCTL] |= level == 2 ? IMASK_HW2 : IMASK_HW1;
+	m_pc = m_ctl[level == 2 ? CTL_INTVEC2 : CTL_INTVEC1] & ~1U;
+	m_icount -= 5;
+	return true;
+}
+
 void nuon_mpe_device::step()
 {
+	if (take_interrupt())
+		return;
+
 	offs_t const pc = m_pc;
 	if ((pc < 0x20200000 || pc >= 0x20400000) && !((pc < 0x20000000 || pc >= 0x20800000) && icache_present()))
 	{
