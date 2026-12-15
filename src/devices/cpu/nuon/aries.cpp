@@ -33,10 +33,11 @@
     sharing the MPEs.
 
     TODO:
-    - the Communication Bus and the units on it: video output (id 65),
-      video input (66), audio (67), debug (68), miscellaneous IO (69),
-      ROM bus (70), DMA controller (71), external host (72), BDU (73),
-      coded data interface (74) and serial peripheral bus (75)
+    - the Communication Bus units: video output (id 65) beyond its
+      counters, video input (66), audio (67), debug (68), miscellaneous IO
+      (69) beyond its timers, ROM bus (70), DMA controller (71), external
+      host (72), BDU (73), coded data interface (74) and serial peripheral
+      bus (75); bus arbitration and latency
     - Main Bus and Other Bus DMA
     - what the Other Bus IO area holds
     - the boot: MPE 0 starts in its instruction ROM and the others halted

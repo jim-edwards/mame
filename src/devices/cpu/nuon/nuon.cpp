@@ -36,7 +36,7 @@
     in the nop form, which skips them.  There are no interlocks.
 
     TODO:
-    - cycle timing, caches, DMA, Communication Bus, interrupts
+    - caches, DMA, interrupts, and the timing that goes with them
     - the instruction ROM can only be read by DMA and instruction fetch
 */
 
