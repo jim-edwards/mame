@@ -57,6 +57,117 @@ void nuon_mpe_device::store(u32 addr, u32 data, int bytes)
 	}
 }
 
+namespace {
+
+// an 8-bit field in bits 29-22 of an element; chroma can be offset by 128
+// and is then signed
+u32 pixel_field(u32 value, bool chroma, bool chnorm)
+{
+	if (chroma && chnorm)
+		return u32(s32(value) - 128) << 22;
+	return value << 22;
+}
+
+// an element back to an 8-bit field, saturated to 0..255; with chnorm,
+// chroma is taken as -128..127 and offset by 128.  Without it an N501
+// saturates chroma as it does luma, not to -128..127.
+u32 field_from(u32 element, bool chroma, bool chnorm)
+{
+	s32 const v = s32(element) >> 22;
+	return std::clamp(v + (chroma && chnorm ? 128 : 0), 0, 255);
+}
+
+} // anonymous namespace
+
+// Pixels go to and from the first three elements of a vector register,
+// each field in bits 29-22 (a 2.14 value).  ld_pz and st_pz also move the
+// fourth element: the control byte of a type 4 pixel, the Z of types 5 and
+// 6.  Types 1 and 3 are indexes into a colour lookup table, loaded as an
+// address in it.  On an N501 the spare byte of a type 6 pixel travels in
+// bits 7-0 of the third element, both ways.
+void nuon_mpe_device::load_pixel(u32 addr, bool low_nibble, u8 type, bool chnorm, bool z, u8 v)
+{
+	u32 e[4] = { 0, 0, 0, m_r[v + 3] };
+	switch (type)
+	{
+	case 1:
+	case 3:
+	{
+		u32 const clut = m_ctl[CTL_CLUTBASE];
+		if (type == 1)
+		{
+			u32 const byte = load(addr, 1);
+			e[0] = (clut & ~0x3fU) | ((low_nibble ? byte & 15 : byte >> 4) << 2);
+		}
+		else
+			e[0] = (clut & ~0x3ffU) | (load(addr, 1) << 2);
+		break;
+	}
+	case 2:
+	case 5:
+	{
+		u32 const word = load(type == 2 ? addr : addr & ~3U, type == 2 ? 2 : 4);
+		u16 const p = type == 2 ? u16(word) : u16(word >> 16);
+		e[0] = BIT(p, 10, 6) << 24;
+		e[1] = pixel_field(BIT(p, 5, 5) << 3, true, chnorm);
+		e[2] = pixel_field(BIT(p, 0, 5) << 3, true, chnorm);
+		if (type == 5 && z)
+			e[3] = word << 16;
+		break;
+	}
+	case 4:
+	case 6:
+	{
+		u32 const p = load(addr & (type == 4 ? ~3U : ~7U), 4);
+		e[0] = pixel_field(BIT(p, 24, 8), false, chnorm);
+		e[1] = pixel_field(BIT(p, 16, 8), true, chnorm);
+		e[2] = pixel_field(BIT(p, 8, 8), true, chnorm);
+		if (type == 4 && z)
+			e[3] = BIT(p, 0, 8) << 24;
+		if (type == 6)
+		{
+			e[2] |= BIT(p, 0, 8);
+			if (z)
+				e[3] = load((addr & ~7U) + 4, 4);
+		}
+		break;
+	}
+	default:
+		logerror("pixel load of type %d is not emulated\n", type);
+		return;
+	}
+	// ld_p leaves the fourth element alone
+	for (int i = 0; i < (z ? 4 : 3); i++)
+		queue_write(v + i, e[i], PORT_MEM, 1);
+}
+
+void nuon_mpe_device::store_pixel(u32 addr, u8 type, bool chnorm, bool z, u8 v)
+{
+	u32 const y = field_from(m_r[v], false, chnorm);
+	u32 const cr = field_from(m_r[v + 1], true, chnorm);
+	u32 const cb = field_from(m_r[v + 2], true, chnorm);
+	switch (type)
+	{
+	case 4:
+		store(addr, (y << 24) | (cr << 16) | (cb << 8) | (z ? m_r[v + 3] >> 24 : 0), 4);
+		break;
+	case 5:
+	{
+		u32 const p = ((y >> 2) << 10) | ((cr >> 3) << 5) | (cb >> 3);
+		store(addr, (p << 16) | (z ? m_r[v + 3] >> 16 : 0), 4);
+		break;
+	}
+	case 6:
+		store(addr & ~7U, (y << 24) | (cr << 16) | (cb << 8) | (m_r[v + 2] & 0xff), 4);
+		if (z)
+			store((addr & ~7U) + 4, m_r[v + 3], 4);
+		break;
+	default:
+		logerror("pixel store of type %d is not emulated\n", type);
+		break;
+	}
+}
+
 void nuon_mpe_device::execute_mem(const unit_op &op)
 {
 	bool const transfer = op.kind >= MEM_LD_B && op.kind <= MEM_ST_PZ;
@@ -153,8 +264,21 @@ void nuon_mpe_device::execute_mem(const unit_op &op)
 		break;
 	}
 
+	case MEM_LD_P:
+	case MEM_LD_PZ:
+	case MEM_ST_P:
+	case MEM_ST_PZ:
+	{
+		u32 const ctl = m_ctl[CTL_LINPIXCTL];
+		bool const z = op.kind == MEM_LD_PZ || op.kind == MEM_ST_PZ;
+		if (op.kind == MEM_LD_P || op.kind == MEM_LD_PZ)
+			load_pixel(addr, false, BIT(ctl, 20, 4), BIT(ctl, 28), z, op.b);
+		else
+			store_pixel(addr, BIT(ctl, 20, 4), BIT(ctl, 28), z, op.b);
+		break;
+	}
+
 	default:
-		// pixel loads and stores come with the pixel operations
 		unsupported(op);
 		break;
 	}

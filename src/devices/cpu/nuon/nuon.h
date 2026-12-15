@@ -181,6 +181,8 @@ private:
 
 	// local memory, as loads and stores see it
 	bool load_fits(u32 addr) const;
+	void load_pixel(u32 addr, bool low_nibble, u8 type, bool chnorm, bool z, u8 v);
+	void store_pixel(u32 addr, u8 type, bool chnorm, bool z, u8 v);
 	u32 load(u32 addr, int bytes);
 	void store(u32 addr, u32 data, int bytes);
 
