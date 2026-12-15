@@ -3753,6 +3753,7 @@ if CPUS["NUON"] then
 		MAME_DIR .. "src/devices/cpu/nuon/nuon.cpp",
 		MAME_DIR .. "src/devices/cpu/nuon/nuon.h",
 		MAME_DIR .. "src/devices/cpu/nuon/nuonalu.cpp",
+		MAME_DIR .. "src/devices/cpu/nuon/nuoncache.cpp",
 		MAME_DIR .. "src/devices/cpu/nuon/nuondecode.cpp",
 		MAME_DIR .. "src/devices/cpu/nuon/nuonflow.cpp",
 		MAME_DIR .. "src/devices/cpu/nuon/nuonmem.cpp",

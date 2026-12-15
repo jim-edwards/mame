@@ -67,6 +67,8 @@ nuon_mpe_device::nuon_mpe_device(const machine_config &mconfig, const char *tag,
 	, m_tag_size(0)
 	, m_comm_send(*this)
 	, m_dma_request(*this)
+	, m_bus_read(*this)
+	, m_bus_write(*this)
 {
 }
 
@@ -101,6 +103,8 @@ void nuon_mpe_device::device_resolve_objects()
 {
 	m_comm_send.resolve();
 	m_dma_request.resolve();
+	m_bus_read.resolve();
+	m_bus_write.resolve();
 }
 
 void nuon_mpe_device::device_start()
@@ -148,6 +152,10 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_comm_tx_full));
 	save_item(NAME(m_comm_tx_failed));
 	save_item(NAME(m_dma_active));
+	save_item(NAME(m_dc_store_pending));
+	save_item(NAME(m_dc_store_addr));
+	save_item(NAME(m_dc_store_data));
+	save_item(NAME(m_dc_store_bytes));
 	// TODO: the pending writes are not saved; a state saved between a load
 	// and the tick its result lands loses the result
 }
@@ -175,6 +183,9 @@ void nuon_mpe_device::reset_mpe()
 	m_comm_tx_info = m_comm_rx_info = m_comm_rx_source = 0;
 	m_comm_rx_full = m_comm_tx_full = m_comm_tx_failed = false;
 	m_dma_active[0] = m_dma_active[1] = 0;
+	m_dc_store_pending = false;
+	m_dc_store_addr = m_dc_store_data = 0;
+	m_dc_store_bytes = 0;
 
 	// coming out of reset, MPE 0 runs its instruction ROM and the others
 	// stay halted; configa says which

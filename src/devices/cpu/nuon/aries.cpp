@@ -131,6 +131,8 @@ void nuon_aries2_device::device_add_mconfig(machine_config &config)
 		m_mpe[i]->set_number(i);
 		m_mpe[i]->set_comm_send(*this, FUNC(nuon_aries2_device::comm_send));
 		m_mpe[i]->set_dma_request(*this, FUNC(nuon_aries2_device::dma_request));
+		m_mpe[i]->set_bus_read(*this, FUNC(nuon_aries2_device::bus_read));
+		m_mpe[i]->set_bus_write(*this, FUNC(nuon_aries2_device::bus_write));
 	}
 
 	m_mpe[0]->set_memory(0x2000, 0x2000, 0x400);
@@ -237,5 +239,17 @@ u32 nuon_aries2_device::misc_io_read(u32 reg)
 	if (reg > 3)
 		LOGCOMM("%s: miscellaneous IO register %x read, not emulated\n", machine().describe_context(), reg);
 	return 0;
+}
+
+// Main Bus SDRAM is at 40000000-7fffffff; everything from 80000000 up is
+// on the Other Bus
+u32 nuon_aries2_device::bus_read(u32 addr)
+{
+	return space(addr >= 0x80000000 ? AS_OTHER_BUS : AS_MAIN_BUS).read_dword(addr & ~3U);
+}
+
+void nuon_aries2_device::bus_write(u32 addr, u32 data)
+{
+	space(addr >= 0x80000000 ? AS_OTHER_BUS : AS_MAIN_BUS).write_dword(addr & ~3U, data);
 }
 

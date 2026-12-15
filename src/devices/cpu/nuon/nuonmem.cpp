@@ -23,11 +23,7 @@ bool nuon_mpe_device::load_fits(u32 addr) const
 u32 nuon_mpe_device::load(u32 addr, int bytes)
 {
 	if (addr < 0x20000000 || addr >= 0x20800000)
-	{
-		// outside local memory: MPEs 0 and 3 reach it through the data cache
-		logerror("load from %08x needs the data cache, which is not emulated\n", addr);
-		return 0;
-	}
+		return dcache_load(addr, bytes);
 	if (!load_fits(addr))
 	{
 		// raised when the result would land, a tick later
@@ -46,7 +42,7 @@ void nuon_mpe_device::store(u32 addr, u32 data, int bytes)
 {
 	if (addr < 0x20000000 || addr >= 0x20800000)
 	{
-		logerror("store to %08x needs the data cache, which is not emulated\n", addr);
+		dcache_store(addr, data, bytes);
 		return;
 	}
 	switch (bytes)
