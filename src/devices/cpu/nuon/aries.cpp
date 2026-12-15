@@ -130,6 +130,7 @@ void nuon_aries2_device::device_add_mconfig(machine_config &config)
 		NUON_MPE(config, m_mpe[i], DERIVED_CLOCK(1, 2));
 		m_mpe[i]->set_number(i);
 		m_mpe[i]->set_comm_send(*this, FUNC(nuon_aries2_device::comm_send));
+		m_mpe[i]->set_dma_request(*this, FUNC(nuon_aries2_device::dma_request));
 	}
 
 	m_mpe[0]->set_memory(0x2000, 0x2000, 0x400);

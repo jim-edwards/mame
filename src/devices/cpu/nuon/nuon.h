@@ -40,6 +40,16 @@ public:
 	// or disabled
 	bool comm_receive(u8 from, const u32 *packet, u8 info);
 
+	// DMA: writing a command pointer hands the command at that local
+	// address to this; dma_done says when it has finished
+	using dma_request_delegate = device_delegate<void (u8 mpe, bool other_bus, u32 command)>;
+	template <typename... T> void set_dma_request(T &&... args) { m_dma_request.set(std::forward<T>(args)...); }
+	void dma_done(bool other_bus);
+
+	// whether DMA finds memory at a local address (on an N501 it writes
+	// nothing from the holes in the local windows)
+	bool dma_fits(u32 addr) const;
+
 protected:
 	// device_t implementation
 	virtual void device_resolve_objects() override ATTR_COLD;
@@ -67,6 +77,8 @@ private:
 		CTL_RX = 0x20, CTL_RY, CTL_XYRANGE, CTL_XYBASE, CTL_XYCTL, CTL_RU, CTL_RV, CTL_UVRANGE,
 		CTL_UVBASE, CTL_UVCTL, CTL_LINPIXCTL, CTL_CLUTBASE, CTL_SVSHIFT, CTL_ACSHIFT, CTL_SP, CTL_DABREAK,
 		CTL_R0 = 0x30,
+		CTL_ODMACTL = 0x50, CTL_ODMACPTR,
+		CTL_MDMACTL = 0x60, CTL_MDMACPTR,
 		CTL_COMMINFO = 0x7e, CTL_COMMCTL, CTL_COMMXMIT, CTL_COMMRECV, // xmit and recv are four longs each
 		CTL_CONFIG = 0xff, // configa, configb, dcachectl and icachectl share the last slot
 		CTL_COUNT = 0x100
@@ -227,6 +239,10 @@ private:
 
 	// Communication Bus interface
 	comm_send_delegate m_comm_send;
+
+	// DMA, per bus (0 Main, 1 Other): commands accepted and not done
+	dma_request_delegate m_dma_request;
+	u8 m_dma_active[2];
 	u32 m_comm_tx[4], m_comm_rx[4];
 	u32 m_commctl;       // the read/write bits: receive disable, retry, lock, target
 	u8 m_comm_tx_info, m_comm_rx_info, m_comm_rx_source;

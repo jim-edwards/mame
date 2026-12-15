@@ -47,6 +47,12 @@ private:
 	u32 other_io_r(offs_t offset);
 	void other_io_w(offs_t offset, u32 data, u32 mem_mask);
 
+	// DMA (ariesdma.cpp)
+	void dma_request(u8 mpe, bool other_bus, u32 command);
+	void dma_linear(u8 mpe, bool other_bus, const u32 *cmd);
+	u32 dma_internal(u8 mpe, u32 flags, u32 addr) const;
+	bool dma_fits(u32 addr) const;
+
 	// the Communication Bus
 	bool comm_send(u8 from, u8 target, const u32 *packet, u8 info);
 	u32 video_out_read(u8 from, u32 reg);
