@@ -47,6 +47,10 @@ private:
 	u32 other_io_r(offs_t offset);
 	void other_io_w(offs_t offset, u32 data, u32 mem_mask);
 
+	// the buses as the MPEs' caches reach them
+	u32 bus_read(u32 addr);
+	void bus_write(u32 addr, u32 data);
+
 	// DMA (ariesdma.cpp)
 	void dma_request(u8 mpe, bool other_bus, u32 command);
 	void dma_linear(u8 mpe, bool other_bus, const u32 *cmd);

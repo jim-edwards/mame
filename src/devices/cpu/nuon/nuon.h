@@ -50,6 +50,12 @@ public:
 	// nothing from the holes in the local windows)
 	bool dma_fits(u32 addr) const;
 
+	// the buses, for cache fills and write-backs: a long at a system address
+	using bus_read_delegate = device_delegate<u32 (u32 addr)>;
+	using bus_write_delegate = device_delegate<void (u32 addr, u32 data)>;
+	template <typename... T> void set_bus_read(T &&... args) { m_bus_read.set(std::forward<T>(args)...); }
+	template <typename... T> void set_bus_write(T &&... args) { m_bus_write.set(std::forward<T>(args)...); }
+
 protected:
 	// device_t implementation
 	virtual void device_resolve_objects() override ATTR_COLD;
@@ -203,6 +209,15 @@ private:
 	void execute_dec(bool rc0, bool rc1);
 	void unsupported(const unit_op &op);
 
+	// the data cache (nuoncache.cpp)
+	struct cache_shape { u32 ways, way_size, block, sets; };
+	bool cache_shape_of(u32 ctl, cache_shape &shape) const;
+	int dcache_find(u32 line, const cache_shape &c, u32 set);
+	u32 dcache_fill(u32 addr, const cache_shape &c);
+	void dcache_finish_store();
+	u32 dcache_load(u32 addr, int bytes);
+	void dcache_store(u32 addr, u32 data, int bytes);
+
 	// local memory, as loads and stores see it
 	bool load_fits(u32 addr) const;
 	u32 bilinear_address(bool uv, u8 &type, bool &chnorm, bool &low_nibble);
@@ -243,6 +258,13 @@ private:
 	// DMA, per bus (0 Main, 1 Other): commands accepted and not done
 	dma_request_delegate m_dma_request;
 	u8 m_dma_active[2];
+
+	// the buses and the data cache's store miss waiting to land
+	bus_read_delegate m_bus_read;
+	bus_write_delegate m_bus_write;
+	bool m_dc_store_pending;
+	u32 m_dc_store_addr, m_dc_store_data;
+	u8 m_dc_store_bytes;
 	u32 m_comm_tx[4], m_comm_rx[4];
 	u32 m_commctl;       // the read/write bits: receive disable, retry, lock, target
 	u8 m_comm_tx_info, m_comm_rx_info, m_comm_rx_source;
