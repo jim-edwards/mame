@@ -214,6 +214,8 @@ private:
 	bool cache_shape_of(u32 ctl, cache_shape &shape) const;
 	int dcache_find(u32 line, const cache_shape &c, u32 set);
 	void dcache_search_cost(int way, const cache_shape &c);
+	bool icache_present() const;
+	u32 icache_locate(u32 addr);
 	u32 dcache_fill(u32 addr, const cache_shape &c);
 	void dcache_finish_store();
 	u32 dcache_load(u32 addr, int bytes);
