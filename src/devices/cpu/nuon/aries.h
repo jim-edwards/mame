@@ -50,6 +50,7 @@ private:
 	// DMA (ariesdma.cpp)
 	void dma_request(u8 mpe, bool other_bus, u32 command);
 	void dma_linear(u8 mpe, bool other_bus, const u32 *cmd);
+	void dma_pixel(u8 mpe, const u32 *cmd);
 	u32 dma_internal(u8 mpe, u32 flags, u32 addr) const;
 	bool dma_fits(u32 addr) const;
 

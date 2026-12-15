@@ -13,13 +13,39 @@
     On an N501 a transfer to or from a part of an MPE's local window with
     nothing fitted writes nothing.
 
+    A pixel command moves a block of pixels between MPE memory, where they
+    are packed in order, and a pixel map in SDRAM.  An N501 keeps pixel maps
+    in 128-byte tiles, 8 rows tall (nuon-probe measured every address bit):
+
+      pixels  tile    byte address bits within the tile
+      32-bit  4 x 8   word: x1^y0^y1^y2, y0, x0, y1, y2; odd x swaps halves
+      16-bit  8 x 8   halfword: x0, x1^x2^y1^y2, x1, y0, y1, y2
+      8-bit   16 x 8  byte: x0, x1, x2^x3^y1^y2, x2, y0, y1, y2
+      4-bit   32 x 8  byte: x1, x2, x3^x4^y1^y2, x3, y0, y1, y2; even x
+                      in the high nibble
+
+    Tiles run across, then down, as many to a row as the map's width
+    needs, counted mod 128.  With the cluster bit, groups of 2 x 2 tiles
+    run across and down instead, the tiles in a group in the order
+    (x ^ y, y).  Pixels with Z (types 5 and 6) have a tile of Zs before
+    each tile of pixels, each Z where its pixel is with byte address bit 2
+    inverted, and a 32-bit Z's halves swapped as its pixel's are.  The
+    map's base is added.
+
+    A transfer runs across x, then down y; with V, down y first.  A counts
+    x (with V, y) down from the start instead of up, B the other one; x
+    wraps at 1024.
+
     TODO:
     - timing: a command completes at once
     - the sparse and byte/word linear modes, chaining and batches
+    - direct pixel commands, the MPEG and triple and double buffer types
 */
 
 #include "emu.h"
 #include "aries.h"
+
+#include <bit>
 
 #define LOG_DMA (1U << 1)
 
@@ -38,6 +64,49 @@ enum : u32
 	DMA_READ = 1U << 13
 };
 
+// the byte offset of pixel (x, y) in a tiled map, from its base; for 4-bit
+// pixels also which nibble
+u32 pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool cluster, bool z_tiles, bool &low_nibble)
+{
+	u32 within;
+	int tile_width;
+	low_nibble = false;
+	switch (bits)
+	{
+	case 32:
+		tile_width = 4;
+		within = ((BIT(x, 1) ^ BIT(y, 0) ^ BIT(y, 1) ^ BIT(y, 2)) | (BIT(y, 0) << 1) | (BIT(x, 0) << 2)
+				| (BIT(y, 1) << 3) | (BIT(y, 2) << 4)) << 2;
+		break;
+	case 16:
+		tile_width = 8;
+		within = (BIT(x, 0) | ((BIT(x, 1) ^ BIT(x, 2) ^ BIT(y, 1) ^ BIT(y, 2)) << 1) | (BIT(x, 1) << 2)
+				| (BIT(y, 0) << 3) | (BIT(y, 1) << 4) | (BIT(y, 2) << 5)) << 1;
+		break;
+	case 8:
+		tile_width = 16;
+		within = BIT(x, 0) | (BIT(x, 1) << 1) | ((BIT(x, 2) ^ BIT(x, 3) ^ BIT(y, 1) ^ BIT(y, 2)) << 2)
+				| (BIT(x, 2) << 3) | (BIT(y, 0) << 4) | (BIT(y, 1) << 5) | (BIT(y, 2) << 6);
+		break;
+	default:
+		tile_width = 32;
+		within = BIT(x, 1) | (BIT(x, 2) << 1) | ((BIT(x, 3) ^ BIT(x, 4) ^ BIT(y, 1) ^ BIT(y, 2)) << 2)
+				| (BIT(x, 3) << 3) | (BIT(y, 0) << 4) | (BIT(y, 1) << 5) | (BIT(y, 2) << 6);
+		low_nibble = BIT(x, 0);
+		break;
+	}
+
+	u32 const tiles_per_row = (xsize * 8 / tile_width) & 127;
+	u32 const tile_x = x / tile_width, tile_y = y >> 3;
+	u32 tile;
+	if (cluster)
+		tile = ((tile_y >> 1) * (tiles_per_row >> 1) + (tile_x >> 1)) * 4
+				+ ((BIT(tile_x, 0) ^ BIT(tile_y, 0)) | (BIT(tile_y, 0) << 1));
+	else
+		tile = tile_y * tiles_per_row + tile_x;
+	return tile * (z_tiles ? 256 : 128) + (z_tiles ? 128 : 0) + within;
+}
+
 } // anonymous namespace
 
 void nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command)
@@ -51,6 +120,12 @@ void nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command)
 	{
 	case 0:
 		dma_linear(mpe, other_bus, cmd);
+		break;
+	case 3:
+		if (other_bus)
+			LOGDMA("MPE %d: pixel DMA on the Other Bus\n", mpe);
+		else
+			dma_pixel(mpe, cmd);
 		break;
 	default:
 		LOGDMA("MPE %d: DMA command type %d not emulated (%08x %08x %08x %08x)\n", mpe, BIT(cmd[0], 14, 2),
@@ -112,3 +187,157 @@ void nuon_aries2_device::dma_linear(u8 mpe, bool other_bus, const u32 *cmd)
 		bus.write_dword(dst, dup ? first : bus.read_dword(src));
 	}
 }
+
+void nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
+{
+	address_space &bus = space(AS_MAIN_BUS);
+	u32 const flags = cmd[0];
+	u32 const mode = BIT(flags, 0, 12);
+	u32 const xsize = BIT(flags, 16, 8);
+	u32 const base = cmd[1] & ~1U;
+	u32 const x0 = BIT(cmd[2], 0, 11), xlen = BIT(cmd[2], 16, 10);
+	u32 const y0 = BIT(cmd[3], 0, 11), ylen = BIT(cmd[3], 16, 10);
+	u32 const internal = dma_internal(mpe, flags, cmd[4] & ~3U);
+	bool const read = flags & DMA_READ;
+	bool const cluster = BIT(mode, 11), back_b = BIT(mode, 9), vertical = BIT(mode, 8), back_a = BIT(mode, 0);
+	u8 const type = BIT(mode, 4, 4);
+	u8 const zcmp = BIT(mode, 1, 3);
+
+	if (flags & (DMA_DIRECT | (1U << 29)))
+	{
+		LOGDMA("MPE %d: direct or chained pixel DMA not emulated\n", mpe);
+		return;
+	}
+
+	// sizes in SDRAM and in MPE memory, in bits; type 8 is 32-bit pixels in
+	// MPE memory stored as 16-bit ones, and types 5 and 6 with ZZZ 7 move
+	// pixels alone
+	int dram_bits, mpe_bits;
+	bool z = false;
+	switch (type)
+	{
+	case 1: dram_bits = mpe_bits = 4; break;
+	case 2: dram_bits = mpe_bits = 16; break;
+	case 3: dram_bits = mpe_bits = 8; break;
+	case 4: dram_bits = mpe_bits = 32; break;
+	case 5: dram_bits = 16; z = true; mpe_bits = zcmp == 7 ? 16 : 32; break;
+	case 6: dram_bits = 32; z = true; mpe_bits = zcmp == 7 ? 32 : 64; break;
+	case 8: dram_bits = 16; mpe_bits = 32; break;
+	default:
+		LOGDMA("MPE %d: pixel DMA type %d not emulated\n", mpe, type);
+		return;
+	}
+	bool const z_moves = z && zcmp != 7;
+
+	auto const mpe_read = [&] (u32 k) -> u64
+	{
+		u32 const bit = k * mpe_bits;
+		u32 const addr = internal + (bit >> 5) * 4;
+		if (mpe_bits == 64)
+			return (u64(bus.read_dword(internal + k * 8)) << 32) | bus.read_dword(internal + k * 8 + 4);
+		return BIT(bus.read_dword(addr), 32 - mpe_bits - (bit & 31), mpe_bits);
+	};
+	auto const mpe_write = [&] (u32 k, u64 value)
+	{
+		if (mpe_bits == 64)
+		{
+			bus.write_dword(internal + k * 8, value >> 32);
+			bus.write_dword(internal + k * 8 + 4, u32(value));
+			return;
+		}
+		u32 const bit = k * mpe_bits;
+		u32 const addr = internal + (bit >> 5) * 4;
+		int const shift = 32 - mpe_bits - (bit & 31);
+		u32 const mask = (mpe_bits == 32 ? ~0U : ((1U << mpe_bits) - 1)) << shift;
+		u32 const old = bus.read_dword(addr);
+		bus.write_dword(addr, (old & ~mask) | ((u32(value) << shift) & mask));
+	};
+	// a field of the map: bits wide, at a byte offset (and nibble)
+	auto const dram_read = [&] (u32 offs, int bits, bool low) -> u32
+	{
+		switch (bits)
+		{
+		case 4: return low ? bus.read_byte(base + offs) & 15 : bus.read_byte(base + offs) >> 4;
+		case 8: return bus.read_byte(base + offs);
+		case 16: return bus.read_word(base + offs);
+		default: return bus.read_dword(base + offs);
+		}
+	};
+	auto const dram_write = [&] (u32 offs, int bits, bool low, u32 value)
+	{
+		switch (bits)
+		{
+		case 4:
+		{
+			u8 const old = bus.read_byte(base + offs);
+			bus.write_byte(base + offs, low ? (old & 0xf0) | (value & 15) : (old & 0x0f) | (value << 4));
+			break;
+		}
+		case 8: bus.write_byte(base + offs, value); break;
+		case 16: bus.write_word(base + offs, value); break;
+		default: bus.write_dword(base + offs, value); break;
+		}
+	};
+	auto const inhibit = [zcmp] (u32 target, u32 transfer)
+	{
+		switch (zcmp)
+		{
+		case 1: return target < transfer;
+		case 2: return target == transfer;
+		case 3: return target <= transfer;
+		case 4: return target > transfer;
+		case 5: return target != transfer;
+		case 6: return target >= transfer;
+		default: return false;
+		}
+	};
+
+	u32 const outer = vertical ? xlen : ylen, inner = vertical ? ylen : xlen;
+	bool const back_x = vertical ? back_b : back_a, back_y = vertical ? back_a : back_b;
+	u32 k = 0;
+	for (u32 o = 0; o < outer; o++)
+	{
+		for (u32 i = 0; i < inner; i++, k++)
+		{
+			u32 const dx = vertical ? o : i, dy = vertical ? i : o;
+			u32 const x = (back_x ? x0 - dx : x0 + dx) & 1023;
+			u32 const y = (back_y ? y0 - dy : y0 + dy) & 2047;
+			bool low;
+			u32 const offs = pixel_offset(xsize, x, y, dram_bits, cluster, z, low);
+			// the Z sits where its pixel would in the tile before, with byte
+			// address bit 2 inverted (halfword index bit 1, word index bit 0)
+			u32 const zaddr = (offs - 128) ^ 4;
+			bool const swap = dram_bits == 32 && BIT(x, 0);
+
+			if (read)
+			{
+				u32 p = dram_read(offs, dram_bits, low);
+				if (swap)
+					p = std::rotl<u32>(p, 16);
+				u64 value = p;
+				if (type == 5 && z_moves)
+					value = (p << 16) | dram_read(zaddr, 16, false);
+				else if (type == 6 && z_moves)
+					value = (u64(p) << 32) | (swap ? std::rotl<u32>(dram_read(zaddr, 32, false), 16) : dram_read(zaddr, 32, false));
+				mpe_write(k, value);
+				continue;
+			}
+
+			u64 const v = mpe_read(k);
+			u32 pixel, zval = 0;
+			switch (type)
+			{
+			case 5: pixel = z_moves ? u32(v >> 16) : u32(v); zval = u32(v) & 0xffff; break;
+			case 6: pixel = z_moves ? u32(v >> 32) : u32(v); zval = u32(v); break;
+			case 8: pixel = (BIT(v, 26, 6) << 10) | (BIT(v, 19, 5) << 5) | BIT(v, 11, 5); break;
+			default: pixel = u32(v); break;
+			}
+			if (z_moves && zcmp && inhibit(dram_read(zaddr, dram_bits, false), zval))
+				continue;
+			dram_write(offs, dram_bits, low, swap ? std::rotl<u32>(pixel, 16) : pixel);
+			if (z_moves)
+				dram_write(zaddr, dram_bits, false, swap ? std::rotl<u32>(zval, 16) : zval);
+		}
+	}
+}
+
