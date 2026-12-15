@@ -79,6 +79,7 @@ private:
 	{
 		CTL_MPECTL = 0x00, CTL_EXCEPSRC, CTL_EXCEPCLR, CTL_EXCEPHALTEN, CTL_CC, CTL_PCFETCH, CTL_PCROUTE, CTL_PCEXEC,
 		CTL_RZ, CTL_RZI1, CTL_RZI2, CTL_INTVEC1, CTL_INTVEC2, CTL_INTSRC, CTL_INTCLR, CTL_INTCTL,
+		CTL_INTEN1, CTL_INTEN1SET, CTL_INTEN1CLR, CTL_INTEN2SEL,
 		CTL_RC0 = 0x1e, CTL_RC1,
 		CTL_RX = 0x20, CTL_RY, CTL_XYRANGE, CTL_XYBASE, CTL_XYCTL, CTL_RU, CTL_RV, CTL_UVRANGE,
 		CTL_UVBASE, CTL_UVCTL, CTL_LINPIXCTL, CTL_CLUTBASE, CTL_SVSHIFT, CTL_ACSHIFT, CTL_SP, CTL_DABREAK,
@@ -88,6 +89,20 @@ private:
 		CTL_COMMINFO = 0x7e, CTL_COMMCTL, CTL_COMMXMIT, CTL_COMMRECV, // xmit and recv are four longs each
 		CTL_CONFIG = 0xff, // configa, configb, dcachectl and icachectl share the last slot
 		CTL_COUNT = 0x100
+	};
+
+	// intsrc bits for the MPE's own sources, and intctl's masks (as read)
+	enum : u32
+	{
+		INT_EXCEPTION = 1U << 0,
+		INT_COMMRECV = 1U << 4,
+		INT_COMMXMIT = 1U << 5,
+		INT_MDMADONE = 1U << 6,
+		INT_ODMADONE = 1U << 8,
+		IMASK_HW1 = 1U << 1,
+		IMASK_SW1 = 1U << 3,
+		IMASK_HW2 = 1U << 5,
+		IMASK_SW2 = 1U << 7
 	};
 
 	// excepsrc bits
@@ -186,6 +201,7 @@ private:
 
 	// run control
 	void reset_mpe();
+	bool take_interrupt();
 	void comm_transmit();
 	void raise_exception(u32 bits);
 
