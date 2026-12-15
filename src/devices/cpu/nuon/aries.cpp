@@ -193,7 +193,11 @@ void nuon_aries2_device::other_io_w(offs_t offset, u32 data, u32 mem_mask)
 bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 info)
 {
 	if (target < 4)
-		return m_mpe[target]->comm_receive(from, packet, info);
+	{
+		// the packet crosses the bus in five ticks: the IDs, then four longs
+		attotime const sent = from < 4 ? m_mpe[from]->local_time() : machine().time();
+		return m_mpe[target]->comm_receive(from, packet, info, sent + m_mpe[target]->clocks_to_attotime(5));
+	}
 
 	u32 value;
 	switch (target)
@@ -211,8 +215,11 @@ bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 inf
 	}
 	if (from >= 4)
 		return true;
+	// the reply arrives 18 ticks after the request was sent: the request
+	// and the reply cross the bus, and the unit takes the rest (fitted to
+	// nuon-probe's time base test on an N501)
 	u32 const reply[4] = { 0, value, 0, 0 };
-	return m_mpe[from]->comm_receive(target, reply, 0);
+	return m_mpe[from]->comm_receive(target, reply, 0, m_mpe[from]->local_time() + m_mpe[from]->clocks_to_attotime(18));
 }
 
 // The video output unit's line and pixel counters run on the 54 MHz

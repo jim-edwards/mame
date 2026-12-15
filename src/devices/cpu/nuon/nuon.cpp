@@ -151,6 +151,11 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_comm_rx_full));
 	save_item(NAME(m_comm_tx_full));
 	save_item(NAME(m_comm_tx_failed));
+	save_item(NAME(m_comm_rx_seen));
+	save_item(NAME(m_comm_tx_sending));
+	save_item(NAME(m_comm_tx_refused));
+	save_item(NAME(m_comm_rx_at));
+	save_item(NAME(m_comm_tx_until));
 	save_item(NAME(m_dma_active));
 	save_item(NAME(m_dc_store_pending));
 	save_item(NAME(m_dc_store_addr));
@@ -182,6 +187,8 @@ void nuon_mpe_device::reset_mpe()
 	m_commctl = 0;
 	m_comm_tx_info = m_comm_rx_info = m_comm_rx_source = 0;
 	m_comm_rx_full = m_comm_tx_full = m_comm_tx_failed = false;
+	m_comm_rx_seen = m_comm_tx_sending = m_comm_tx_refused = false;
+	m_comm_rx_at = m_comm_tx_until = attotime::zero;
 	m_dma_active[0] = m_dma_active[1] = 0;
 	m_dc_store_pending = false;
 	m_stall = 0;
@@ -218,7 +225,7 @@ u32 nuon_mpe_device::ctl_read(u16 slot)
 		// once, so nothing is ever pending)
 		return (m_ctl[slot] & 0x60) | std::min<u8>(m_dma_active[slot == CTL_ODMACTL], 15);
 	case CTL_COMMCTL:
-		return (m_comm_rx_full ? 0x80000000 : 0) | (m_comm_rx_source << 16) | (m_comm_tx_full ? 0x8000 : 0)
+		return (comm_rx_visible() ? 0x80000000 : 0) | (m_comm_rx_source << 16) | (m_comm_tx_full ? 0x8000 : 0)
 				| (m_comm_tx_failed ? 0x4000 : 0) | m_commctl;
 	case CTL_PCFETCH:
 	case CTL_PCROUTE:
@@ -389,24 +396,27 @@ void nuon_mpe_device::ctlreg_w(offs_t offset, u32 data, u32 mem_mask)
 
 // A packet goes to its target when the bus allows; one that is refused is
 // tried again every tick with the retry flag, or else marks the transmit
-// as failed.
+// as failed.  One taken keeps the transmit buffer full while it crosses
+// the bus, five ticks: the IDs, then four longs.
 void nuon_mpe_device::comm_transmit()
 {
 	m_comm_tx_failed = false;
 	m_comm_tx_full = true;
 	if (m_comm_send.isnull() || m_comm_send(m_number, m_commctl & 0xff, m_comm_tx, m_comm_tx_info))
 	{
-		m_comm_tx_full = false;
-		m_ctl[CTL_INTSRC] |= INT_COMMXMIT;
+		m_comm_tx_sending = true;
+		m_comm_tx_until = local_time() + clocks_to_attotime(COMM_PACKET_TICKS);
 	}
 	else if (!BIT(m_commctl, 13))
 	{
-		m_comm_tx_full = false;
-		m_comm_tx_failed = true;
+		// a refusal ends the transfer after the IDs
+		m_comm_tx_sending = true;
+		m_comm_tx_refused = true;
+		m_comm_tx_until = local_time() + clocks_to_attotime(COMM_REFUSED_TICKS);
 	}
 }
 
-bool nuon_mpe_device::comm_receive(u8 from, const u32 *packet, u8 info)
+bool nuon_mpe_device::comm_receive(u8 from, const u32 *packet, u8 info, const attotime &arrival)
 {
 	if (m_comm_rx_full || BIT(m_commctl, 30))
 		return false;
@@ -414,7 +424,21 @@ bool nuon_mpe_device::comm_receive(u8 from, const u32 *packet, u8 info)
 	m_comm_rx_source = from;
 	m_comm_rx_info = info;
 	m_comm_rx_full = true;
-	m_ctl[CTL_INTSRC] |= INT_COMMRECV;
+	m_comm_rx_seen = false;
+	m_comm_rx_at = arrival;
+	return true;
+}
+
+// a packet in the receive buffer shows once it has crossed the bus
+bool nuon_mpe_device::comm_rx_visible()
+{
+	if (!m_comm_rx_full || (executing() ? local_time() : machine().time()) < m_comm_rx_at)
+		return false;
+	if (!m_comm_rx_seen)
+	{
+		m_comm_rx_seen = true;
+		m_ctl[CTL_INTSRC] |= INT_COMMRECV;
+	}
 	return true;
 }
 
@@ -592,8 +616,17 @@ void nuon_mpe_device::step()
 		return;
 	}
 
-	if (m_comm_tx_full)
+	if (m_comm_tx_sending && local_time() >= m_comm_tx_until)
+	{
+		m_comm_tx_sending = false;
+		m_comm_tx_full = false;
+		m_comm_tx_failed = m_comm_tx_refused;
+		m_comm_tx_refused = false;
+		m_ctl[CTL_INTSRC] |= INT_COMMXMIT;
+	}
+	else if (m_comm_tx_full && !m_comm_tx_sending)
 		comm_transmit();
+	comm_rx_visible();
 
 	m_serial++;
 	bool const in_delay_slot = m_branch_slots != 0;
