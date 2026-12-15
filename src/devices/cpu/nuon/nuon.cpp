@@ -36,7 +36,7 @@
     in the nop form, which skips them.  There are no interlocks.
 
     TODO:
-    - cycle timing, caches, DMA, Communication Bus, interrupts
+    - caches, DMA, interrupts, and the timing that goes with them
     - the instruction ROM can only be read by DMA and instruction fetch
 */
 
@@ -65,6 +65,7 @@ nuon_mpe_device::nuon_mpe_device(const machine_config &mconfig, const char *tag,
 	, m_dtram_size(0)
 	, m_iram_size(0)
 	, m_tag_size(0)
+	, m_comm_send(*this)
 {
 }
 
@@ -93,6 +94,11 @@ void nuon_mpe_device::local_map(address_map &map)
 		map(0x20480000, 0x20480000 + m_tag_size - 1).ram();
 	}
 	map(0x20500000, 0x20500fff).rw(FUNC(nuon_mpe_device::ctlreg_r), FUNC(nuon_mpe_device::ctlreg_w));
+}
+
+void nuon_mpe_device::device_resolve_objects()
+{
+	m_comm_send.resolve();
 }
 
 void nuon_mpe_device::device_start()
@@ -130,6 +136,15 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_branch_target));
 	save_item(NAME(m_branch_slots));
 	save_item(NAME(m_serial));
+	save_item(NAME(m_comm_tx));
+	save_item(NAME(m_comm_rx));
+	save_item(NAME(m_commctl));
+	save_item(NAME(m_comm_tx_info));
+	save_item(NAME(m_comm_rx_info));
+	save_item(NAME(m_comm_rx_source));
+	save_item(NAME(m_comm_rx_full));
+	save_item(NAME(m_comm_tx_full));
+	save_item(NAME(m_comm_tx_failed));
 	// TODO: the pending writes are not saved; a state saved between a load
 	// and the tick its result lands loses the result
 }
@@ -151,6 +166,12 @@ void nuon_mpe_device::reset_mpe()
 	m_branch_slots = 0;
 	m_single_step = false;
 
+	std::fill(std::begin(m_comm_tx), std::end(m_comm_tx), 0);
+	std::fill(std::begin(m_comm_rx), std::end(m_comm_rx), 0);
+	m_commctl = 0;
+	m_comm_tx_info = m_comm_rx_info = m_comm_rx_source = 0;
+	m_comm_rx_full = m_comm_tx_full = m_comm_tx_failed = false;
+
 	// coming out of reset, MPE 0 runs its instruction ROM and the others
 	// stay halted; configa says which
 	bool const boots = m_irom_size != 0;
@@ -168,6 +189,11 @@ u32 nuon_mpe_device::ctl_read(u16 slot)
 		return (m_ctl[CTL_MPECTL] & 0x0ff0) | (m_was_reset ? 0x8000 : 0) | (m_single_step ? 0x8 : 0) | (m_go ? 0x2 : 0);
 	case CTL_EXCEPCLR:
 		return 0;
+	case CTL_COMMINFO:
+		return (m_comm_rx_info << 16) | m_comm_tx_info;
+	case CTL_COMMCTL:
+		return (m_comm_rx_full ? 0x80000000 : 0) | (m_comm_rx_source << 16) | (m_comm_tx_full ? 0x8000 : 0)
+				| (m_comm_tx_failed ? 0x4000 : 0) | m_commctl;
 	case CTL_PCFETCH:
 	case CTL_PCROUTE:
 	case CTL_PCEXEC:
@@ -229,6 +255,12 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 		break;
 	case CTL_PCROUTE:
 		break;
+	case CTL_COMMINFO:
+		m_comm_tx_info = data & 0xff;
+		break;
+	case CTL_COMMCTL:
+		m_commctl = data & 0x400030ff;
+		break;
 	case CTL_RC0:
 	case CTL_RC1:
 		m_ctl[slot] = data & 0xffff;
@@ -246,6 +278,15 @@ u32 nuon_mpe_device::ctlreg_r(offs_t offset)
 {
 	if ((offset >> 2) == CTL_CONFIG)
 		return m_config[offset & 3];
+	if ((offset >> 2) == CTL_COMMXMIT)
+		return m_comm_tx[offset & 3];
+	if ((offset >> 2) == CTL_COMMRECV)
+	{
+		// reading the last long empties the receive buffer
+		if ((offset & 3) == 3 && !machine().side_effects_disabled())
+			m_comm_rx_full = false;
+		return m_comm_rx[offset & 3];
+	}
 	if (offset & 3) {
 		LOGCTLREG("%s: ctlreg read from unaligned slot %08x\n", machine().describe_context(), 0x20500000 + offset * 4);
 		return 0;
@@ -264,12 +305,49 @@ void nuon_mpe_device::ctlreg_w(offs_t offset, u32 data, u32 mem_mask)
 			COMBINE_DATA(&m_config[offset & 3]);
 		return;
 	}
+	if ((offset >> 2) == CTL_COMMXMIT)
+	{
+		// writing the last long sends the packet
+		COMBINE_DATA(&m_comm_tx[offset & 3]);
+		if ((offset & 3) == 3)
+			comm_transmit();
+		return;
+	}
+	if ((offset >> 2) == CTL_COMMRECV)
+		return;
 	if (!(offset & 3))
 	{
 		u32 value = ctl_read(offset >> 2);
 		COMBINE_DATA(&value);
 		ctl_write(offset >> 2, value);
 	}
+}
+
+// A packet goes to its target when the bus allows; one that is refused is
+// tried again every tick with the retry flag, or else marks the transmit
+// as failed.
+void nuon_mpe_device::comm_transmit()
+{
+	m_comm_tx_failed = false;
+	m_comm_tx_full = true;
+	if (m_comm_send.isnull() || m_comm_send(m_number, m_commctl & 0xff, m_comm_tx, m_comm_tx_info))
+		m_comm_tx_full = false;
+	else if (!BIT(m_commctl, 13))
+	{
+		m_comm_tx_full = false;
+		m_comm_tx_failed = true;
+	}
+}
+
+bool nuon_mpe_device::comm_receive(u8 from, const u32 *packet, u8 info)
+{
+	if (m_comm_rx_full || BIT(m_commctl, 30))
+		return false;
+	std::copy_n(packet, 4, m_comm_rx);
+	m_comm_rx_source = from;
+	m_comm_rx_info = info;
+	m_comm_rx_full = true;
+	return true;
 }
 
 void nuon_mpe_device::raise_exception(u32 bits)
@@ -401,6 +479,9 @@ void nuon_mpe_device::step()
 		commit_writes(true);
 		return;
 	}
+
+	if (m_comm_tx_full)
+		comm_transmit();
 
 	m_serial++;
 	bool const in_delay_slot = m_branch_slots != 0;

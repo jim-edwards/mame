@@ -31,8 +31,18 @@ public:
 	template <typename T> void set_data_rom(T &&tag, u32 bytes) { m_dtrom.set_tag(std::forward<T>(tag)); m_dtrom_size = bytes; }
 	template <typename T> void set_instruction_rom(T &&tag, u32 bytes) { m_irom.set_tag(std::forward<T>(tag)); m_irom_size = bytes; }
 
+	// the Communication Bus: the MPE sends a packet to a target ID with
+	// this; it returns whether the target took it
+	using comm_send_delegate = device_delegate<bool (u8 from, u8 target, const u32 *packet, u8 info)>;
+	template <typename... T> void set_comm_send(T &&... args) { m_comm_send.set(std::forward<T>(args)...); }
+
+	// a packet arriving for this MPE; false when its receive buffer is full
+	// or disabled
+	bool comm_receive(u8 from, const u32 *packet, u8 info);
+
 protected:
 	// device_t implementation
+	virtual void device_resolve_objects() override ATTR_COLD;
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
 
@@ -57,6 +67,7 @@ private:
 		CTL_RX = 0x20, CTL_RY, CTL_XYRANGE, CTL_XYBASE, CTL_XYCTL, CTL_RU, CTL_RV, CTL_UVRANGE,
 		CTL_UVBASE, CTL_UVCTL, CTL_LINPIXCTL, CTL_CLUTBASE, CTL_SVSHIFT, CTL_ACSHIFT, CTL_SP, CTL_DABREAK,
 		CTL_R0 = 0x30,
+		CTL_COMMINFO = 0x7e, CTL_COMMCTL, CTL_COMMXMIT, CTL_COMMRECV, // xmit and recv are four longs each
 		CTL_CONFIG = 0xff, // configa, configb, dcachectl and icachectl share the last slot
 		CTL_COUNT = 0x100
 	};
@@ -157,6 +168,7 @@ private:
 
 	// run control
 	void reset_mpe();
+	void comm_transmit();
 	void raise_exception(u32 bits);
 
 	// decoding (nuondecode.cpp)
@@ -212,6 +224,13 @@ private:
 	u32 m_branch_target;
 	u8 m_branch_slots;
 	bool m_ecu_taken;   // set when this instruction's ECU operation was taken
+
+	// Communication Bus interface
+	comm_send_delegate m_comm_send;
+	u32 m_comm_tx[4], m_comm_rx[4];
+	u32 m_commctl;       // the read/write bits: receive disable, retry, lock, target
+	u8 m_comm_tx_info, m_comm_rx_info, m_comm_rx_source;
+	bool m_comm_rx_full, m_comm_tx_full, m_comm_tx_failed;
 
 	std::vector<pending_write> m_writes;
 	u32 m_serial;
