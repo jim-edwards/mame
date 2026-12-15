@@ -47,6 +47,11 @@ private:
 	u32 other_io_r(offs_t offset);
 	void other_io_w(offs_t offset, u32 data, u32 mem_mask);
 
+	// the Communication Bus
+	bool comm_send(u8 from, u8 target, const u32 *packet, u8 info);
+	u32 video_out_read(u8 from, u32 reg);
+	u32 misc_io_read(u32 reg);
+
 	address_space_config m_main_bus_config;
 	address_space_config m_other_bus_config;
 

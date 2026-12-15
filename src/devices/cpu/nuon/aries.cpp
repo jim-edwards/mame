@@ -51,11 +51,39 @@
 #include "aries.h"
 
 #define LOG_UNMAPPED (1U << 1)
+#define LOG_COMM     (1U << 2)
 
 #define VERBOSE 0
 #include "logmacro.h"
 
 #define LOGUNMAPPED(...) LOGMASKED(LOG_UNMAPPED, __VA_ARGS__)
+#define LOGCOMM(...)     LOGMASKED(LOG_COMM, __VA_ARGS__)
+
+namespace {
+
+// Communication Bus IDs: MPEs use their number; the other units have
+// fixed ones
+enum : u8
+{
+	COMM_VIDEO_OUT = 0x41,
+	COMM_VIDEO_IN = 0x42,
+	COMM_AUDIO = 0x43,
+	COMM_DEBUG = 0x44,
+	COMM_MISC_IO = 0x45,
+	COMM_ROM_BUS = 0x46,
+	COMM_DMA = 0x47,
+	COMM_HOST = 0x48,
+	COMM_BDU = 0x49,
+	COMM_CODED_DATA = 0x4a,
+	COMM_SERIAL_BUS = 0x4b
+};
+
+// video timing as an N501's BIOS leaves it (NTSC): 54 MHz ticks per
+// line, and lines before the line counter wraps
+constexpr u32 VIDEO_HLEN = 3432;
+constexpr u32 VIDEO_VLEN = 525;
+
+} // anonymous namespace
 
 
 DEFINE_DEVICE_TYPE(NUON_ARIES2, nuon_aries2_device, "nuon_aries2", "VM Labs NUON Aries 2 (MMP-L3C)")
@@ -100,6 +128,7 @@ void nuon_aries2_device::device_add_mconfig(machine_config &config)
 	{
 		NUON_MPE(config, m_mpe[i], DERIVED_CLOCK(1, 2));
 		m_mpe[i]->set_number(i);
+		m_mpe[i]->set_comm_send(*this, FUNC(nuon_aries2_device::comm_send));
 	}
 
 	m_mpe[0]->set_memory(0x2000, 0x2000, 0x400);
@@ -151,3 +180,60 @@ void nuon_aries2_device::other_io_w(offs_t offset, u32 data, u32 mem_mask)
 {
 	LOGUNMAPPED("%s: Other Bus IO %08x = %08x & %08x\n", machine().describe_context(), 0xfff00000 + offset * 4, data, mem_mask);
 }
+
+// A packet on the Communication Bus.  MPEs take it into their receive
+// buffer.  An IO unit takes a packet with a register number in its first
+// long as a read, and answers with the value in the second long of a
+// packet back to the sender.  A unit that cannot answer yet (the
+// sender's receive buffer is full) refuses the request.
+bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 info)
+{
+	if (target < 4)
+		return m_mpe[target]->comm_receive(from, packet, info);
+
+	u32 value;
+	switch (target)
+	{
+	case COMM_VIDEO_OUT:
+		value = video_out_read(from, packet[0]);
+		break;
+	case COMM_MISC_IO:
+		value = misc_io_read(packet[0]);
+		break;
+	default:
+		LOGCOMM("%s: packet for unit %02x not emulated: %08x %08x %08x %08x\n", machine().describe_context(), target,
+				packet[0], packet[1], packet[2], packet[3]);
+		return true;
+	}
+	if (from >= 4)
+		return true;
+	u32 const reply[4] = { 0, value, 0, 0 };
+	return m_mpe[from]->comm_receive(target, reply, 0);
+}
+
+// The video output unit's line and pixel counters run on the 54 MHz
+// video clock; a read gives their value at the moment the sender asked.
+u32 nuon_aries2_device::video_out_read(u8 from, u32 reg)
+{
+	u64 const ticks = (from < 4 ? m_mpe[from]->local_time() : machine().time()).as_ticks(clock() / 2);
+	switch (reg)
+	{
+	case 0x84: // pixel counter within the line
+		return ticks % VIDEO_HLEN;
+	case 0x8c: // line counter
+		return (ticks / VIDEO_HLEN) % VIDEO_VLEN;
+	default:
+		LOGCOMM("%s: video output register %x read, not emulated\n", machine().describe_context(), reg);
+		return 0;
+	}
+}
+
+// The timers: on an N501 they did not count while nuon-probe ran, so they
+// read 0 until something starts them, which is not emulated yet.
+u32 nuon_aries2_device::misc_io_read(u32 reg)
+{
+	if (reg > 3)
+		LOGCOMM("%s: miscellaneous IO register %x read, not emulated\n", machine().describe_context(), reg);
+	return 0;
+}
+
