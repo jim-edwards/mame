@@ -1,7 +1,7 @@
 // license:BSD-3-Clause
 // copyright-holders:Jim Edwards
 /*
-    VM Labs NUON MPE: the data cache
+    VM Labs NUON MPE: the data and instruction caches
 
     MPEs 0 and 3 reach memory outside their local windows through a data
     cache (and an instruction cache for code).  dcachectl sets it up: ways
@@ -23,6 +23,12 @@
       cache, when the line is filled and the store lands.
     - DMA neither sees nor updates the cache.
 
+    The instruction cache, set up by icachectl the same way, keeps its
+    lines in instruction RAM: a line from address A at 20300000 + (A mod
+    the way size), its tag (the line's address with bit 0 for valid) one
+    word per line in the instruction tag RAM.  A miss costs about 63
+    ticks from Main Bus SDRAM.
+
     Timing: the ways are searched one a tick, starting with the way last
     used, so a hit in another way costs a tick for each way passed over.
     A miss searches them all, then waits 46 ticks for the line from Main
@@ -42,6 +48,7 @@ constexpr u32 DC_FILLING = 1U << 29;
 // ticks to bring a line in, by bus
 constexpr u32 FILL_MAIN = 46;
 constexpr u32 FILL_OTHER = 72;
+constexpr u32 IFILL = 63;
 
 } // anonymous namespace
 
@@ -189,3 +196,32 @@ void nuon_mpe_device::dcache_store(u32 addr, u32 data, int bytes)
 	u32 const tag_addr = 0x20400000 + (way * c.sets + set) * 4;
 	m_program.write_dword(tag_addr, m_program.read_dword(tag_addr) | TAG_DIRTY | (BIT(offs, 4) ? TAG_UPPER : 0));
 }
+
+bool nuon_mpe_device::icache_present() const
+{
+	cache_shape c;
+	return cache_shape_of(m_config[3], c);
+}
+
+// where in instruction RAM the code at addr is, filling its line first if
+// the cache does not hold it (direct mapped: the first way only)
+u32 nuon_mpe_device::icache_locate(u32 addr)
+{
+	cache_shape c;
+	if (!cache_shape_of(m_config[3], c))
+		return addr;
+	u32 const line = addr & ~(c.block - 1);
+	u32 const index = (addr % c.way_size) / c.block;
+	u32 const tag_addr = 0x20480000 + index * 4;
+	u32 const data = 0x20300000 + (line % c.way_size);
+	u32 const tag = m_program.read_dword(tag_addr);
+	if (!(tag & TAG_VALID) || (tag & ~(c.block - 1)) != line)
+	{
+		for (u32 i = 0; i < c.block; i += 4)
+			m_program.write_dword(data + i, m_bus_read(line + i));
+		m_program.write_dword(tag_addr, line | TAG_VALID);
+		m_stall += IFILL;
+	}
+	return data + (addr & (c.block - 1));
+}
+

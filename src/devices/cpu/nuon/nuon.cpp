@@ -509,7 +509,7 @@ bool nuon_mpe_device::condition(u8 code) const
 void nuon_mpe_device::step()
 {
 	offs_t const pc = m_pc;
-	if (pc < 0x20200000 || pc >= 0x20400000)
+	if ((pc < 0x20200000 || pc >= 0x20400000) && !((pc < 0x20000000 || pc >= 0x20800000) && icache_present()))
 	{
 		// code outside local memory runs through the instruction cache
 		logerror("fetch from %08x needs the instruction cache, which is not emulated; MPE %d stopped\n", pc, m_number);

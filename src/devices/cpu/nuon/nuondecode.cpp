@@ -38,6 +38,9 @@ constexpr u32 abs_base(u32 sel)
 
 u16 nuon_mpe_device::fetch16(offs_t pc)
 {
+	// code outside local memory comes through the instruction cache
+	if (pc < 0x20000000 || pc >= 0x20800000)
+		return m_program.read_word(icache_locate(pc));
 	return m_program.read_word(pc);
 }
 
