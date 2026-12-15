@@ -23,8 +23,10 @@ class nuon_mpe_device : public cpu_device
 public:
 	nuon_mpe_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
 
-	// configuration: local memory sizes in bytes (0 for none), and the
-	// regions holding the data and instruction ROMs for an MPE that has them
+	// configuration: the MPE's number, local memory sizes in bytes (0 for
+	// none), and the regions holding the data and instruction ROMs for an
+	// MPE that has them
+	void set_number(u8 number) { m_number = number; }
 	void set_memory(u32 dtram, u32 iram, u32 tags) { m_dtram_size = dtram; m_iram_size = iram; m_tag_size = tags; }
 	template <typename T> void set_data_rom(T &&tag, u32 bytes) { m_dtrom.set_tag(std::forward<T>(tag)); m_dtrom_size = bytes; }
 	template <typename T> void set_instruction_rom(T &&tag, u32 bytes) { m_irom.set_tag(std::forward<T>(tag)); m_irom_size = bytes; }
@@ -36,7 +38,7 @@ protected:
 
 	// device_execute_interface implementation
 	virtual uint32_t execute_min_cycles() const noexcept override { return 1; }
-	virtual uint32_t execute_max_cycles() const noexcept override { return 1; }
+	virtual uint32_t execute_max_cycles() const noexcept override { return 3; }
 	virtual void execute_run() override;
 
 	// device_memory_interface implementation
@@ -46,15 +48,147 @@ protected:
 	virtual std::unique_ptr<util::disasm_interface> create_disassembler() override;
 
 private:
+	// control register slots, one every 16 bytes from 20500000
+	enum : u16
+	{
+		CTL_MPECTL = 0x00, CTL_EXCEPSRC, CTL_EXCEPCLR, CTL_EXCEPHALTEN, CTL_CC, CTL_PCFETCH, CTL_PCROUTE, CTL_PCEXEC,
+		CTL_RZ, CTL_RZI1, CTL_RZI2, CTL_INTVEC1, CTL_INTVEC2, CTL_INTSRC, CTL_INTCLR, CTL_INTCTL,
+		CTL_RC0 = 0x1e, CTL_RC1,
+		CTL_RX = 0x20, CTL_RY, CTL_XYRANGE, CTL_XYBASE, CTL_XYCTL, CTL_RU, CTL_RV, CTL_UVRANGE,
+		CTL_UVBASE, CTL_UVCTL, CTL_LINPIXCTL, CTL_CLUTBASE, CTL_SVSHIFT, CTL_ACSHIFT, CTL_SP, CTL_DABREAK,
+		CTL_R0 = 0x30,
+		CTL_CONFIG = 0xff, // configa, configb, dcachectl and icachectl share the last slot
+		CTL_COUNT = 0x100
+	};
+
+	// excepsrc bits
+	enum : u32
+	{
+		EXCEP_HALT = 1U << 0,
+		EXCEP_BREAKPOINT = 1U << 2,
+		EXCEP_RFMEMPORT = 1U << 4,
+		EXCEP_RFMULPORT = 1U << 5,
+		EXCEP_DBUS_ADDRESS = 1U << 7
+	};
+
+	// condition code bits
+	enum : u32
+	{
+		CC_Z = 1U << 0, CC_C = 1U << 1, CC_V = 1U << 2, CC_N = 1U << 3, CC_MV = 1U << 4,
+		CC_C0Z = 1U << 5, CC_C1Z = 1U << 6, CC_MODGE = 1U << 7, CC_MODMI = 1U << 8,
+		CC_CF0 = 1U << 9, CC_CF1 = 1U << 10
+	};
+
+	// one unit's part of an instruction, as decoded
+	struct unit_op
+	{
+		u16 kind = 0;   // operation; 0 when the unit has nothing to do
+		u8 mode = 0;    // operand form, per unit
+		u8 a = 0, b = 0, c = 0, d = 0; // register fields
+		u32 imm = 0;    // immediate or address
+		s32 imm2 = 0;   // second immediate (a shift count)
+	};
+
+	// one instruction: what every unit does in one tick
+	struct instruction
+	{
+		u32 length = 0; // bytes
+		unit_op alu, mem, mul, rcu, ecu;
+		bool dec_rc0 = false, dec_rc1 = false;
+		bool breakpoint = false;
+		bool unknown = false;
+	};
+
+	// operations, by unit
+	enum : u16
+	{
+		OP_NONE = 0,
+
+		ECU_HALT = 0x100, ECU_BRA, ECU_JMP, ECU_JSR, ECU_RTS, ECU_RTI1, ECU_RTI2,
+
+		MEM_MV_S = 0x200, MEM_MV_V, MEM_LD_B, MEM_LD_W, MEM_LD_S, MEM_LD_SV, MEM_LD_V, MEM_LD_P, MEM_LD_PZ,
+		MEM_ST_S, MEM_ST_SV, MEM_ST_V, MEM_ST_P, MEM_ST_PZ, MEM_PUSH, MEM_POP, MEM_MIRROR,
+
+		ALU_ADD = 0x300, ALU_SUB, ALU_CMP, ALU_AND, ALU_FTST, ALU_OR, ALU_EOR, ALU_ADDWC, ALU_SUBWC, ALU_CMPWC,
+		ALU_COPY, ALU_NEG, ALU_ABS, ALU_ASL, ALU_ASR, ALU_LSR, ALU_BTST, ALU_AS, ALU_LS, ALU_ROT,
+		ALU_BITS, ALU_BUTT, ALU_SAT, ALU_MSB, ALU_ADD_SV, ALU_SUB_SV, ALU_ADD_P, ALU_SUB_P,
+
+		MUL_MUL = 0x400, MUL_MUL_SV, MUL_MUL_P, MUL_DOTP, MUL_ADDM, MUL_SUBM, MUL_BUTTM,
+
+		RCU_ADDR = 0x500, RCU_MVR, RCU_MODULO, RCU_RANGE
+	};
+
+	// operand forms (unit_op::mode)
+	// MEM: how the address is formed, and MEM_IMM for an immediate source
+	static constexpr u8 ADDR_ABS = 0, ADDR_REG = 1, ADDR_XY = 2, ADDR_UV = 3, MEM_IMM = 1 << 4;
+	// ECU: a taken jump skips its two delay slots; the target is register b
+	static constexpr u8 ECU_NOP_FORM = 1 << 0, ECU_REG = 1 << 1;
+	// ALU: the result is B op A, into c.  A is register a or the immediate,
+	// shifted by imm2 or by register d (rotated with ALUF_ROT); B is
+	// register b or, with ALUF_B_IMM, the immediate
+	static constexpr u8 ALUF_A_IMM = 1 << 0, ALUF_B_IMM = 1 << 1, ALUF_SH_IMM = 1 << 2, ALUF_SH_REG = 1 << 3,
+			ALUF_ROT = 1 << 4, ALUF_NO_DEST = 1 << 5;
+	// MUL and RCU operands
+	static constexpr u8 OPND_IMM = 1 << 0, OPND_SH_IMM = 1 << 1, OPND_SH_REG = 1 << 2;
+
+	// register file write ports
+	enum : u8 { PORT_ALU = 0, PORT_MEM, PORT_MUL, PORT_RCU };
+
+	// a result on its way to a register: r0-r31, then REG_CTL + control slot
+	struct pending_write
+	{
+		u16 reg;
+		u8 port;
+		u8 due;      // instructions to go before it lands, after this one
+		u32 serial;  // the instruction that made it
+		u32 value;
+		u32 mask;
+	};
+
+	static constexpr u16 REG_CTL = 32;
+
 	void local_map(address_map &map) ATTR_COLD;
 
 	u32 ctlreg_r(offs_t offset);
 	void ctlreg_w(offs_t offset, u32 data, u32 mem_mask = ~0);
+	u32 ctl_read(u16 slot);
+	void ctl_write(u16 slot, u32 data);
+
+	// run control
+	void reset_mpe();
+	void raise_exception(u32 bits);
+
+	// decoding (nuondecode.cpp)
+	u16 fetch16(offs_t pc);
+	u32 decode(offs_t pc, instruction &insn);
+	void decode_packet16(u16 w, bool prefixed, u32 prefix, instruction &insn);
+	void decode_packet32(u16 w1, u16 w2, bool prefixed, u32 prefix, instruction &insn);
+
+	// execution
+	void step();
+	bool condition(u8 code) const;
+	void queue_write(u16 reg, u32 value, u8 port, int late, u32 mask = ~0U);
+	void commit_writes();
+
+	void execute_ecu(const unit_op &op, offs_t pc, u32 length);
+	void execute_mem(const unit_op &op);
+	void execute_alu(const unit_op &op);
+	void execute_mul(const unit_op &op);
+	void execute_rcu(const unit_op &op);
+	void execute_dec(bool rc0, bool rc1);
+	void unsupported(const unit_op &op);
+
+	// local memory, as loads and stores see it
+	bool load_fits(u32 addr) const;
+	u32 load(u32 addr, int bytes);
+	void store(u32 addr, u32 data, int bytes);
 
 	address_space_config m_program_config;
 	optional_memory_region m_dtrom;
 	optional_memory_region m_irom;
+	memory_access<32, 2, 0, ENDIANNESS_BIG>::specific m_program;
 
+	u8 m_number;
 	u32 m_dtrom_size;
 	u32 m_irom_size;
 	u32 m_dtram_size;
@@ -62,14 +196,22 @@ private:
 	u32 m_tag_size;
 
 	// registers
-	u32 m_pc;
+	u32 m_pc;           // the next instruction to execute (pcexec)
 	u32 m_r[32];
-	u32 m_rz, m_rzi1, m_rzi2;
-	u32 m_rc0, m_rc1;
-	u32 m_rx, m_ry, m_ru, m_rv;
-	u32 m_sp;
-	u32 m_cc;
-	u32 m_ctlreg[0x100];
+	u32 m_ctl[CTL_COUNT];
+	u32 m_config[4];    // configa, configb, dcachectl, icachectl
+	bool m_go;
+	bool m_single_step;
+	bool m_was_reset;
+
+	// a taken branch waiting for its delay slots to pass
+	u32 m_branch_target;
+	u8 m_branch_slots;
+	bool m_ecu_taken;   // set when this instruction's ECU operation was taken
+
+	std::vector<pending_write> m_writes;
+	u32 m_serial;
+	u32 m_unknown_pc;   // the last unknown instruction logged
 
 	int m_icount;
 };

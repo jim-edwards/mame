@@ -97,7 +97,10 @@ device_memory_interface::space_config_vector nuon_aries2_device::memory_space_co
 void nuon_aries2_device::device_add_mconfig(machine_config &config)
 {
 	for (int i = 0; i < 4; i++)
+	{
 		NUON_MPE(config, m_mpe[i], DERIVED_CLOCK(1, 2));
+		m_mpe[i]->set_number(i);
+	}
 
 	m_mpe[0]->set_memory(0x2000, 0x2000, 0x400);
 	m_mpe[0]->set_data_rom("^mpe0_dtrom", 0x4000);

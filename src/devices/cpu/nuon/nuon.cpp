@@ -19,17 +19,24 @@
       20500000-205fffff  ctlreg  control registers, one every 16 bytes
       20600000-207fffff  reserved
 
-    The windows are 1 Mbyte; only the start of each is populated.  How the
-    rest of a window decodes (mirrors or open bus) is mostly not known yet.
-    On an N501, MPE 0's 128-byte instruction ROM repeats through
+    The windows are 1 Mbyte; only the start of each is populated.  On an
+    N501, MPE 0's 128-byte instruction ROM repeats through
     20200000-20207fff; MPEs 1 and 2 read zeros there.  A DMA from
     20208000-2020ffff finishes without writing anything.  Loads from the
-    instruction ROM, and from past the end of the data ROM or tag RAM,
-    set excepsrc bit 7.
+    instruction ROM, and from past the end of the data ROM, the tag RAMs or
+    the data and instruction RAMs, set excepsrc bit 7.
+
+    Execution: an instruction is a group of packets, one per unit (ALU,
+    MUL, MEM, RCU, ECU), all reading the registers as they were at the start
+    of the tick.  Results go through a queue: most land at the end of the
+    tick, loads and multiplies at the end of the next one.  Two results
+    landing through the same register file write port on the same tick (a
+    load followed by mv_s) raise a port conflict exception, as on an N501.
+    The two packets after a taken branch execute before the target, except
+    in the nop form, which skips them.  There are no interlocks.
 
     TODO:
-    - everything: instruction decode and execution, caches, DMA,
-      Communication Bus, interrupts
+    - cycle timing, caches, DMA, Communication Bus, interrupts
     - the instruction ROM can only be read by DMA and instruction fetch
 */
 
@@ -52,6 +59,7 @@ nuon_mpe_device::nuon_mpe_device(const machine_config &mconfig, const char *tag,
 	, m_program_config("program", ENDIANNESS_BIG, 32, 32, 0, address_map_constructor(FUNC(nuon_mpe_device::local_map), this))
 	, m_dtrom(*this, finder_base::DUMMY_TAG)
 	, m_irom(*this, finder_base::DUMMY_TAG)
+	, m_number(0)
 	, m_dtrom_size(0)
 	, m_irom_size(0)
 	, m_dtram_size(0)
@@ -89,6 +97,7 @@ void nuon_mpe_device::local_map(address_map &map)
 
 void nuon_mpe_device::device_start()
 {
+	space(AS_PROGRAM).specific(m_program);
 	set_icountptr(m_icount);
 
 	state_add(STATE_GENPC, "GENPC", m_pc).noshow();
@@ -96,66 +105,350 @@ void nuon_mpe_device::device_start()
 	state_add(0, "PC", m_pc);
 	for (int i = 0; i < 32; i++)
 		state_add(1 + i, util::string_format("R%d", i).c_str(), m_r[i]);
-	state_add(33, "RZ", m_rz);
-	state_add(34, "RZI1", m_rzi1);
-	state_add(35, "RZI2", m_rzi2);
-	state_add(36, "RC0", m_rc0);
-	state_add(37, "RC1", m_rc1);
-	state_add(38, "RX", m_rx);
-	state_add(39, "RY", m_ry);
-	state_add(40, "RU", m_ru);
-	state_add(41, "RV", m_rv);
-	state_add(42, "SP", m_sp);
-	state_add(43, "CC", m_cc);
+	state_add(33, "RZ", m_ctl[CTL_RZ]);
+	state_add(34, "RZI1", m_ctl[CTL_RZI1]);
+	state_add(35, "RZI2", m_ctl[CTL_RZI2]);
+	state_add(36, "RC0", m_ctl[CTL_RC0]);
+	state_add(37, "RC1", m_ctl[CTL_RC1]);
+	state_add(38, "RX", m_ctl[CTL_RX]);
+	state_add(39, "RY", m_ctl[CTL_RY]);
+	state_add(40, "RU", m_ctl[CTL_RU]);
+	state_add(41, "RV", m_ctl[CTL_RV]);
+	state_add(42, "SP", m_ctl[CTL_SP]);
+	state_add(43, "CC", m_ctl[CTL_CC]).formatstr("%03X");
+	state_add(44, "EXCEPSRC", m_ctl[CTL_EXCEPSRC]);
+
+	m_unknown_pc = ~0U;
 
 	save_item(NAME(m_pc));
 	save_item(NAME(m_r));
-	save_item(NAME(m_rz));
-	save_item(NAME(m_rzi1));
-	save_item(NAME(m_rzi2));
-	save_item(NAME(m_rc0));
-	save_item(NAME(m_rc1));
-	save_item(NAME(m_rx));
-	save_item(NAME(m_ry));
-	save_item(NAME(m_ru));
-	save_item(NAME(m_rv));
-	save_item(NAME(m_sp));
-	save_item(NAME(m_cc));
-	save_item(NAME(m_ctlreg));
+	save_item(NAME(m_ctl));
+	save_item(NAME(m_config));
+	save_item(NAME(m_go));
+	save_item(NAME(m_single_step));
+	save_item(NAME(m_was_reset));
+	save_item(NAME(m_branch_target));
+	save_item(NAME(m_branch_slots));
+	save_item(NAME(m_serial));
+	// TODO: the pending writes are not saved; a state saved between a load
+	// and the tick its result lands loses the result
 }
 
 void nuon_mpe_device::device_reset()
 {
-	m_pc = 0x20300000;
-	std::fill(std::begin(m_r), std::end(m_r), 0);
-	m_rz = m_rzi1 = m_rzi2 = 0;
-	m_rc0 = m_rc1 = 0;
-	m_rx = m_ry = m_ru = m_rv = 0;
-	m_sp = 0;
-	m_cc = 0;
-	std::fill(std::begin(m_ctlreg), std::end(m_ctlreg), 0);
+	reset_mpe();
+	m_was_reset = true;
 }
 
-void nuon_mpe_device::execute_run()
+void nuon_mpe_device::reset_mpe()
 {
-	// no instructions are executed yet: every MPE stays halted
-	m_icount = 0;
+	std::fill(std::begin(m_r), std::end(m_r), 0);
+	std::fill(std::begin(m_ctl), std::end(m_ctl), 0);
+	m_ctl[CTL_EXCEPHALTEN] = 0x1fff;
+	m_writes.clear();
+	m_serial = 0;
+	m_branch_target = 0;
+	m_branch_slots = 0;
+	m_single_step = false;
+
+	// coming out of reset, MPE 0 runs its instruction ROM and the others
+	// stay halted; configa says which
+	bool const boots = m_irom_size != 0;
+	m_config[0] = 0x03030000 | (m_number << 8) | (boots ? 1 : 0);
+	m_config[1] = m_config[2] = m_config[3] = 0;
+	m_pc = boots ? 0x20200000 : 0x20300000;
+	m_go = boots;
+}
+
+u32 nuon_mpe_device::ctl_read(u16 slot)
+{
+	switch (slot)
+	{
+	case CTL_MPECTL:
+		return (m_ctl[CTL_MPECTL] & 0x0ff0) | (m_was_reset ? 0x8000 : 0) | (m_single_step ? 0x8 : 0) | (m_go ? 0x2 : 0);
+	case CTL_EXCEPCLR:
+		return 0;
+	case CTL_PCFETCH:
+	case CTL_PCROUTE:
+	case CTL_PCEXEC:
+		return m_pc;
+	default:
+		if (slot >= CTL_R0 && slot < CTL_R0 + 32)
+			return m_r[slot - CTL_R0];
+		return m_ctl[slot];
+	}
+}
+
+void nuon_mpe_device::ctl_write(u16 slot, u32 data)
+{
+	switch (slot)
+	{
+	case CTL_MPECTL:
+		// pairs of bits: the upper one sets a flag, the lower one clears it
+		if (BIT(data, 13))
+		{
+			reset_mpe();
+			m_go = false;
+			m_was_reset = true;
+		}
+		if (BIT(data, 14))
+			m_was_reset = false;
+		if (BIT(data, 0))
+			m_go = false;
+		if (BIT(data, 1))
+			m_go = true;
+		if (BIT(data, 2))
+			m_single_step = false;
+		if (BIT(data, 3))
+			m_single_step = true;
+		for (int bit = 4; bit < 12; bit += 2)
+		{
+			if (BIT(data, bit))
+				m_ctl[CTL_MPECTL] &= ~(2U << bit);
+			if (BIT(data, bit + 1))
+				m_ctl[CTL_MPECTL] |= 2U << bit;
+		}
+		break;
+	case CTL_EXCEPSRC:
+		m_ctl[CTL_EXCEPSRC] |= data & 0x1fff;
+		break;
+	case CTL_EXCEPCLR:
+		m_ctl[CTL_EXCEPSRC] &= ~data;
+		break;
+	case CTL_CC:
+		// cf0 and cf1 follow the coprocessor; a store cannot set them
+		m_ctl[CTL_CC] = (data & 0x1ff) | (m_ctl[CTL_CC] & (CC_CF0 | CC_CF1));
+		break;
+	case CTL_PCFETCH:
+	case CTL_PCEXEC:
+		m_pc = data & ~1U;
+		m_branch_slots = 0;
+		break;
+	case CTL_PCROUTE:
+		break;
+	case CTL_RC0:
+	case CTL_RC1:
+		m_ctl[slot] = data & 0xffff;
+		break;
+	default:
+		if (slot >= CTL_R0 && slot < CTL_R0 + 32)
+			m_r[slot - CTL_R0] = data;
+		else
+			m_ctl[slot] = data;
+		break;
+	}
 }
 
 u32 nuon_mpe_device::ctlreg_r(offs_t offset)
 {
+	if ((offset >> 2) == CTL_CONFIG)
+		return m_config[offset & 3];
 	if (offset & 3) {
 		LOGCTLREG("%s: ctlreg read from unaligned slot %08x\n", machine().describe_context(), 0x20500000 + offset * 4);
 		return 0;
 	}
 	if (!machine().side_effects_disabled())
 		LOGCTLREG("%s: ctlreg %08x read\n", machine().describe_context(), 0x20500000 + offset * 4);
-	return m_ctlreg[offset >> 2];
+	return ctl_read(offset >> 2);
 }
 
 void nuon_mpe_device::ctlreg_w(offs_t offset, u32 data, u32 mem_mask)
 {
 	LOGCTLREG("%s: ctlreg %08x = %08x & %08x\n", machine().describe_context(), 0x20500000 + offset * 4, data, mem_mask);
+	if ((offset >> 2) == CTL_CONFIG)
+	{
+		if (offset & 3)
+			COMBINE_DATA(&m_config[offset & 3]);
+		return;
+	}
 	if (!(offset & 3))
-		COMBINE_DATA(&m_ctlreg[offset >> 2]);
+	{
+		u32 value = ctl_read(offset >> 2);
+		COMBINE_DATA(&value);
+		ctl_write(offset >> 2, value);
+	}
+}
+
+void nuon_mpe_device::raise_exception(u32 bits)
+{
+	m_ctl[CTL_EXCEPSRC] |= bits;
+	if (m_ctl[CTL_EXCEPHALTEN] & bits)
+		m_go = false;
+	else
+		logerror("exception %x at %08x not set to halt; exception interrupts are not emulated\n", bits, m_pc);
+}
+
+void nuon_mpe_device::unsupported(const unit_op &op)
+{
+	logerror("operation %03x at %08x is not emulated yet; MPE %d stopped\n", op.kind, m_pc, m_number);
+	m_go = false;
+}
+
+void nuon_mpe_device::queue_write(u16 reg, u32 value, u8 port, int late, u32 mask)
+{
+	m_writes.push_back(pending_write{ reg, port, u8(late), m_serial, value, mask });
+}
+
+void nuon_mpe_device::commit_writes()
+{
+	// results due this tick land, in the order they were made; two from
+	// different instructions through the MEM or MUL port collide
+	u32 mem_serial = 0, mul_serial = 0;
+	bool mem_seen = false, mul_seen = false;
+	u32 excep = 0;
+	auto out = m_writes.begin();
+	for (auto it = m_writes.begin(); it != m_writes.end(); ++it)
+	{
+		if (it->due)
+		{
+			it->due--;
+			*out++ = *it;
+			continue;
+		}
+		if (it->port == PORT_MEM)
+		{
+			if (mem_seen && mem_serial != it->serial)
+				excep |= EXCEP_RFMEMPORT;
+			mem_seen = true;
+			mem_serial = it->serial;
+		}
+		else if (it->port == PORT_MUL)
+		{
+			if (mul_seen && mul_serial != it->serial)
+				excep |= EXCEP_RFMULPORT;
+			mul_seen = true;
+			mul_serial = it->serial;
+		}
+		if (it->reg < REG_CTL)
+			m_r[it->reg] = (m_r[it->reg] & ~it->mask) | (it->value & it->mask);
+		else
+		{
+			u32 &r = m_ctl[it->reg - REG_CTL];
+			r = (r & ~it->mask) | (it->value & it->mask);
+		}
+	}
+	m_writes.erase(out, m_writes.end());
+	if (excep)
+		raise_exception(excep);
+}
+
+bool nuon_mpe_device::condition(u8 code) const
+{
+	u32 const cc = m_ctl[CTL_CC];
+	bool const z = cc & CC_Z, c = cc & CC_C, v = cc & CC_V, n = cc & CC_N;
+	switch (code & 0x1f)
+	{
+	case 0x00: return !z;                         // ne
+	case 0x01: return cc & CC_C0Z;                // c0eq
+	case 0x02: return cc & CC_C1Z;                // c1eq
+	case 0x03: return !c;                         // cc
+	case 0x04: return z;                          // eq
+	case 0x05: return c;                          // cs
+	case 0x06: return !v;                         // vc
+	case 0x07: return v;                          // vs
+	case 0x08: return n != v;                     // lt
+	case 0x09: return !(cc & CC_MV);              // mvc
+	case 0x0a: return cc & CC_MV;                 // mvs
+	case 0x0b: return !c && !z;                   // hi
+	case 0x0c: return z || n != v;                // le
+	case 0x0d: return c || z;                     // ls
+	case 0x0e: return !n;                         // pl
+	case 0x0f: return n;                          // mi
+	case 0x10: return !z && n == v;               // gt
+	case 0x11: return true;                       // t
+	case 0x12: return cc & CC_MODMI;              // modmi
+	case 0x13: return !(cc & CC_MODMI);           // modpl
+	case 0x14: return n == v;                     // ge
+	case 0x15: return cc & CC_MODGE;              // modge
+	case 0x16: return !(cc & CC_MODGE);           // modlt
+	case 0x18: return !(cc & CC_C0Z);             // c0ne
+	case 0x1b: return !(cc & CC_CF0);             // cf0lo
+	case 0x1c: return !(cc & CC_C1Z);             // c1ne
+	case 0x1d: return cc & CC_CF0;                // cf0hi
+	case 0x1e: return !(cc & CC_CF1);             // cf1lo
+	case 0x1f: return cc & CC_CF1;                // cf1hi
+	default:
+		return false;
+	}
+}
+
+void nuon_mpe_device::step()
+{
+	offs_t const pc = m_pc;
+	if (pc < 0x20200000 || pc >= 0x20400000)
+	{
+		// code outside local memory runs through the instruction cache
+		logerror("fetch from %08x needs the instruction cache, which is not emulated; MPE %d stopped\n", pc, m_number);
+		m_go = false;
+		return;
+	}
+
+	instruction insn;
+	u32 const length = decode(pc, insn);
+	if (insn.unknown)
+	{
+		if (pc != m_unknown_pc)
+			logerror("unknown instruction at %08x (%04x %04x %04x %04x); MPE %d stopped\n", pc,
+					fetch16(pc), fetch16(pc + 2), fetch16(pc + 4), fetch16(pc + 6), m_number);
+		m_unknown_pc = pc;
+		m_go = false;
+		return;
+	}
+
+	m_serial++;
+	bool const in_delay_slot = m_branch_slots != 0;
+	m_ecu_taken = false;
+	u32 next = pc + length;
+
+	if (insn.ecu.kind && !in_delay_slot)
+		execute_ecu(insn.ecu, pc, length);
+	if (insn.rcu.kind)
+		execute_rcu(insn.rcu);
+	if (insn.dec_rc0 || insn.dec_rc1)
+		execute_dec(insn.dec_rc0, insn.dec_rc1);
+	if (insn.alu.kind)
+		execute_alu(insn.alu);
+	if (insn.mul.kind)
+		execute_mul(insn.mul);
+	if (insn.mem.kind)
+		execute_mem(insn.mem);
+	if (insn.breakpoint)
+		raise_exception(EXCEP_BREAKPOINT);
+
+	commit_writes();
+
+	if (in_delay_slot)
+	{
+		if (--m_branch_slots == 0)
+			next = m_branch_target;
+	}
+	else if (m_ecu_taken)
+	{
+		if (insn.ecu.mode & ECU_NOP_FORM)
+		{
+			// the two packets after it are dropped: two dead ticks
+			next = m_branch_target;
+			m_icount -= 2;
+		}
+		else
+			m_branch_slots = 2;
+	}
+	m_pc = next;
+}
+
+void nuon_mpe_device::execute_run()
+{
+	while (m_icount > 0)
+	{
+		if (!m_go)
+		{
+			m_icount = 0;
+			return;
+		}
+		debugger_instruction_hook(m_pc);
+		step();
+		m_icount--;
+		if (m_single_step)
+			m_go = false;
+	}
 }
