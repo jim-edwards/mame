@@ -425,6 +425,9 @@ void n5xx_state::n501(machine_config &config)
 	screen.set_screen_update(FUNC(n5xx_state::screen_update));
 
 	NUON_ARIES2(config, m_nuon, 108_MHz_XTAL); // ARIES 2.1, internally divided by 2
+	// the MPEs share buses and talk over the Communication Bus within a few
+	// ticks of each other, so they run in step
+	config.set_perfect_quantum("nuon:mpe0");
 	m_nuon->set_addrmap(nuon_aries2_device::AS_MAIN_BUS, &n5xx_state::nuon_main_map);
 	m_nuon->set_addrmap(nuon_aries2_device::AS_OTHER_BUS, &n5xx_state::nuon_other_map);
 
