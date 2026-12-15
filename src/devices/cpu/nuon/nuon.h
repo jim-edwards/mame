@@ -213,6 +213,7 @@ private:
 	struct cache_shape { u32 ways, way_size, block, sets; };
 	bool cache_shape_of(u32 ctl, cache_shape &shape) const;
 	int dcache_find(u32 line, const cache_shape &c, u32 set);
+	void dcache_search_cost(int way, const cache_shape &c);
 	u32 dcache_fill(u32 addr, const cache_shape &c);
 	void dcache_finish_store();
 	u32 dcache_load(u32 addr, int bytes);
@@ -262,6 +263,7 @@ private:
 	// the buses and the data cache's store miss waiting to land
 	bus_read_delegate m_bus_read;
 	bus_write_delegate m_bus_write;
+	u32 m_stall;          // ticks the current instruction waits, on top of its own
 	bool m_dc_store_pending;
 	u32 m_dc_store_addr, m_dc_store_data;
 	u8 m_dc_store_bytes;
