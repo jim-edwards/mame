@@ -39,8 +39,9 @@
       coded data interface (74) and serial peripheral bus (75)
     - Main Bus and Other Bus DMA
     - what the Other Bus IO area holds
-    - the boot: which MPE starts, and what sets the top bits of mpectl
-      that MPE 0's boot loader tests
+    - the boot: MPE 0 starts in its instruction ROM and the others halted
+      (configa's reset field on an N501); what sets the top bits of
+      mpectl that MPE 0's boot loader tests is not known
     - the version number, 02 for Aries 2, in the top byte of the host
       interrupt control register
     - the Aries 2 bugs that software can see (VM Labs' MMP-L3C bug list)

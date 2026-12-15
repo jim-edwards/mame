@@ -22,9 +22,10 @@
     The windows are 1 Mbyte; only the start of each is populated.  How the
     rest of a window decodes (mirrors or open bus) is mostly not known yet.
     On an N501, MPE 0's 128-byte instruction ROM repeats through
-    20200000-20207fff, and 20208000-2020ffff reads the same 32K of
-    unknown data on MPEs 0 and 2.  Loads from the instruction ROM, and
-    from past the end of the data ROM or tag RAM, set excepsrc bit 7.
+    20200000-20207fff; MPEs 1 and 2 read zeros there.  A DMA from
+    20208000-2020ffff finishes without writing anything.  Loads from the
+    instruction ROM, and from past the end of the data ROM or tag RAM,
+    set excepsrc bit 7.
 
     TODO:
     - everything: instruction decode and execution, caches, DMA,
