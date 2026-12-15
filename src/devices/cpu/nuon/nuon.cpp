@@ -184,6 +184,7 @@ void nuon_mpe_device::reset_mpe()
 	m_comm_rx_full = m_comm_tx_full = m_comm_tx_failed = false;
 	m_dma_active[0] = m_dma_active[1] = 0;
 	m_dc_store_pending = false;
+	m_stall = 0;
 	m_dc_store_addr = m_dc_store_data = 0;
 	m_dc_store_bytes = 0;
 
@@ -556,6 +557,8 @@ void nuon_mpe_device::step()
 	commit_writes();
 	if (!m_go)
 		commit_writes(true);
+	m_icount -= m_stall;
+	m_stall = 0;
 
 	if (in_delay_slot)
 	{

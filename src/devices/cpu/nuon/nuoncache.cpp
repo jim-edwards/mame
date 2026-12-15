@@ -23,8 +23,10 @@
       cache, when the line is filled and the store lands.
     - DMA neither sees nor updates the cache.
 
-    TODO:
-    - timing
+    Timing: the ways are searched one a tick, starting with the way last
+    used, so a hit in another way costs a tick for each way passed over.
+    A miss searches them all, then waits 46 ticks for the line from Main
+    Bus SDRAM and 72 from the System Bus.
 */
 
 #include "emu.h"
@@ -37,7 +39,19 @@ constexpr u32 TAG_DIRTY = 1U << 1;
 constexpr u32 TAG_UPPER = 1U << 4;
 constexpr u32 DC_FILLING = 1U << 29;
 
+// ticks to bring a line in, by bus
+constexpr u32 FILL_MAIN = 46;
+constexpr u32 FILL_OTHER = 72;
+
 } // anonymous namespace
+
+// the ticks a search costs: one for each way tried before the one found,
+// starting with the way last used; a miss tries them all
+void nuon_mpe_device::dcache_search_cost(int way, const cache_shape &c)
+{
+	u32 const first = BIT(m_config[2], 12, 2);
+	m_stall += way < 0 ? c.ways - 1 : (u32(way) + c.ways - first) % c.ways;
+}
 
 bool nuon_mpe_device::cache_shape_of(u32 ctl, cache_shape &shape) const
 {
@@ -72,6 +86,7 @@ u32 nuon_mpe_device::dcache_fill(u32 addr, const cache_shape &c)
 	u32 const tag_addr = 0x20400000 + (way * c.sets + set) * 4;
 	u32 const data = 0x20100000 + way * c.way_size + set * c.block;
 	u32 const old = m_program.read_dword(tag_addr);
+	m_stall += line >= 0x80000000 ? FILL_OTHER : FILL_MAIN;
 	if ((old & TAG_VALID) && (old & TAG_DIRTY))
 	{
 		u32 const victim = old & ~(c.block - 1);
@@ -124,6 +139,7 @@ u32 nuon_mpe_device::dcache_load(u32 addr, int bytes)
 	u32 const line = addr & ~(c.block - 1);
 	u32 const set = (addr / c.block) % c.sets;
 	int way = dcache_find(line, c, set);
+	dcache_search_cost(way, c);
 	if (way < 0)
 		way = dcache_fill(addr, c);
 	else
@@ -149,6 +165,7 @@ void nuon_mpe_device::dcache_store(u32 addr, u32 data, int bytes)
 	u32 const line = addr & ~(c.block - 1);
 	u32 const set = (addr / c.block) % c.sets;
 	int const way = dcache_find(line, c, set);
+	dcache_search_cost(way, c);
 	if (way < 0)
 	{
 		// allocate at the next access; point at the way to fill now
