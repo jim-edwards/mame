@@ -168,19 +168,52 @@ void nuon_mpe_device::store_pixel(u32 addr, u8 type, bool chnorm, bool z, u8 v)
 	}
 }
 
+// (xy) and (uv): base + (y * width + x) * element size, from the integer
+// parts of the index registers.  The binary point sits mipmap bits above
+// bit 16, and the width is divided by the same power of two; a tile value
+// clears that many top bits of the register first; a rev bit reverses the
+// integer bits.  A width of 0 leaves y out.
+u32 nuon_mpe_device::bilinear_address(bool uv, u8 &type, bool &chnorm, bool &low_nibble)
+{
+	u32 const ctl = m_ctl[uv ? CTL_UVCTL : CTL_XYCTL];
+	u32 const base = m_ctl[uv ? CTL_UVBASE : CTL_XYBASE] & ~3U;
+	u32 rx = m_ctl[uv ? CTL_RU : CTL_RX];
+	u32 ry = m_ctl[uv ? CTL_RV : CTL_RY];
+	u32 const mipmap = std::min<u32>(BIT(ctl, 24, 3), 4);
+	type = BIT(ctl, 20, 4);
+	chnorm = BIT(ctl, 28);
+
+	rx &= ~0U >> BIT(ctl, 16, 4);
+	ry &= ~0U >> BIT(ctl, 12, 4);
+	int const bits = 16 - mipmap;
+	u32 x = rx >> (16 + mipmap);
+	u32 y = ry >> (16 + mipmap);
+	if (BIT(ctl, 30))
+		x = bitswap<16>(x, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) >> (16 - bits);
+	if (BIT(ctl, 29))
+		y = bitswap<16>(y, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) >> (16 - bits);
+	u32 const index = y * (BIT(ctl, 0, 11) >> mipmap) + x;
+
+	// element sizes in nibbles, by type
+	static const u8 nibbles[16] = { 0, 1, 4, 2, 8, 8, 16, 0, 2, 4, 8, 0, 16, 32, 0, 0 };
+	u32 const offset = index * nibbles[type];
+	low_nibble = offset & 1;
+	return base + (offset >> 1);
+}
+
 void nuon_mpe_device::execute_mem(const unit_op &op)
 {
 	bool const transfer = op.kind >= MEM_LD_B && op.kind <= MEM_ST_PZ;
 	u8 const mode = op.mode & 0x0f;
 	u32 addr = op.imm;
+	u32 const linpixctl = m_ctl[CTL_LINPIXCTL];
+	u8 pixel_type = BIT(linpixctl, 20, 4);
+	bool chnorm = BIT(linpixctl, 28);
+	bool low_nibble = false;
 	if (transfer && mode == ADDR_REG)
 		addr = m_r[op.a];
 	else if (transfer && (mode == ADDR_XY || mode == ADDR_UV))
-	{
-		// bilinear addressing comes with the pixel operations
-		unsupported(op);
-		return;
-	}
+		addr = bilinear_address(mode == ADDR_UV, pixel_type, chnorm, low_nibble);
 
 	switch (op.kind)
 	{
@@ -269,12 +302,11 @@ void nuon_mpe_device::execute_mem(const unit_op &op)
 	case MEM_ST_P:
 	case MEM_ST_PZ:
 	{
-		u32 const ctl = m_ctl[CTL_LINPIXCTL];
 		bool const z = op.kind == MEM_LD_PZ || op.kind == MEM_ST_PZ;
 		if (op.kind == MEM_LD_P || op.kind == MEM_LD_PZ)
-			load_pixel(addr, false, BIT(ctl, 20, 4), BIT(ctl, 28), z, op.b);
+			load_pixel(addr, low_nibble, pixel_type, chnorm, z, op.b);
 		else
-			store_pixel(addr, BIT(ctl, 20, 4), BIT(ctl, 28), z, op.b);
+			store_pixel(addr, pixel_type, chnorm, z, op.b);
 		break;
 	}
 
