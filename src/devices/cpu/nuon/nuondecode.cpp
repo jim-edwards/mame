@@ -280,29 +280,26 @@ void nuon_mpe_device::decode_packet32(u16 w1, u16 w2, bool prefixed, u32 prefix,
 		unit_op &op = insn.ecu;
 		op.a = a;
 		op.mode = BIT(w2, 11) ? ECU_NOP_FORM : 0;
+		// bits 10-9 pick the operation; bit 8 is the top bit of a target
 		u32 const target = (BIT(w2, 8) << 13) | (BIT(w2, 0, 8) << 5) | b;
-		switch (BIT(w2, 8, 3))
+		switch (BIT(w2, 9, 2))
 		{
 		case 0:
 			op.kind = ECU_BRA;
 			op.imm = util::sext(target, 14) * 2;
 			break;
+		case 1:
 		case 2:
-		case 4:
-			op.kind = BIT(w2, 8, 3) == 2 ? ECU_JMP : ECU_JSR;
+			op.kind = BIT(w2, 9, 2) == 1 ? ECU_JMP : ECU_JSR;
 			if (prefixed)
 				op.imm = ((BIT(prefix, 9, 18) << 13) | (BIT(w2, 0, 8) << 5) | b) << 1;
 			else
 				op.imm = (BIT(target, 13) ? IRAM_BASE : IROM_BASE) + (BIT(target, 0, 13) << 1);
 			break;
-		case 6:
-		case 7:
-			op.kind = BIT(w2, 8, 3) == 6 ? ECU_JMP : ECU_JSR;
+		case 3:
+			op.kind = BIT(w2, 8) ? ECU_JSR : ECU_JMP;
 			op.mode |= ECU_REG;
 			op.b = b;
-			break;
-		default:
-			insn.unknown = true;
 			break;
 		}
 		if (prefixed && op.kind != ECU_JMP && op.kind != ECU_JSR)
