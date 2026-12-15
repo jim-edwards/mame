@@ -385,6 +385,7 @@ void nuon_mpe_device::step()
 		// code outside local memory runs through the instruction cache
 		logerror("fetch from %08x needs the instruction cache, which is not emulated; MPE %d stopped\n", pc, m_number);
 		m_go = false;
+		commit_writes(true);
 		return;
 	}
 
@@ -397,6 +398,7 @@ void nuon_mpe_device::step()
 					fetch16(pc), fetch16(pc + 2), fetch16(pc + 4), fetch16(pc + 6), m_number);
 		m_unknown_pc = pc;
 		m_go = false;
+		commit_writes(true);
 		return;
 	}
 
