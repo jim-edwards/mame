@@ -36,9 +36,9 @@ public:
 	using comm_send_delegate = device_delegate<bool (u8 from, u8 target, const u32 *packet, u8 info)>;
 	template <typename... T> void set_comm_send(T &&... args) { m_comm_send.set(std::forward<T>(args)...); }
 
-	// a packet arriving for this MPE; false when its receive buffer is full
-	// or disabled
-	bool comm_receive(u8 from, const u32 *packet, u8 info);
+	// a packet arriving for this MPE, there at the given time; false when
+	// its receive buffer is full or disabled
+	bool comm_receive(u8 from, const u32 *packet, u8 info, const attotime &arrival);
 
 	// DMA: writing a command pointer hands the command at that local
 	// address to this; dma_done says when it has finished
@@ -191,6 +191,8 @@ private:
 	};
 
 	static constexpr u16 REG_CTL = 32;
+	static constexpr u32 COMM_PACKET_TICKS = 5;
+	static constexpr u32 COMM_REFUSED_TICKS = 3;
 
 	void local_map(address_map &map) ATTR_COLD;
 
@@ -289,6 +291,9 @@ private:
 	u32 m_commctl;       // the read/write bits: receive disable, retry, lock, target
 	u8 m_comm_tx_info, m_comm_rx_info, m_comm_rx_source;
 	bool m_comm_rx_full, m_comm_tx_full, m_comm_tx_failed;
+	bool m_comm_rx_seen, m_comm_tx_sending, m_comm_tx_refused;
+	attotime m_comm_rx_at, m_comm_tx_until;   // when a packet arrives; when the one sent has gone
+	bool comm_rx_visible();
 
 	std::vector<pending_write> m_writes;
 	u32 m_serial;
