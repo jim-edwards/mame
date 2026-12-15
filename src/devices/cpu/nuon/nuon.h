@@ -143,6 +143,7 @@ private:
 		u32 serial;  // the instruction that made it
 		u32 value;
 		u32 mask;
+		u32 excep;   // exception raised when it lands (a load that faulted)
 	};
 
 	static constexpr u16 REG_CTL = 32;
@@ -168,7 +169,7 @@ private:
 	void step();
 	bool condition(u8 code) const;
 	void queue_write(u16 reg, u32 value, u8 port, int late, u32 mask = ~0U);
-	void commit_writes();
+	void commit_writes(bool drain = false);
 
 	void execute_ecu(const unit_op &op, offs_t pc, u32 length);
 	void execute_mem(const unit_op &op);

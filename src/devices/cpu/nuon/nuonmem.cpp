@@ -1,7 +1,13 @@
 // license:BSD-3-Clause
 // copyright-holders:James Edwards
 /*
-    VM Labs NUON MPE: the memory unit (loads, stores and moves)
+    VM Labs NUON MPE: the memory unit (loads, stores and register moves)
+
+    Loads land a tick late; moves at the end of the tick.  Both go through
+    the MEM write port.  A load from a part of local memory with nothing
+    fitted raises excepsrc bit 7, as on an N501: the instruction ROM, the
+    data ROM past its end, the tag RAMs past theirs, and the data and
+    instruction RAMs past their size.
 */
 
 #include "emu.h"
@@ -16,9 +22,16 @@ bool nuon_mpe_device::load_fits(u32 addr) const
 
 u32 nuon_mpe_device::load(u32 addr, int bytes)
 {
+	if (addr < 0x20000000 || addr >= 0x20800000)
+	{
+		// outside local memory: MPEs 0 and 3 reach it through the data cache
+		logerror("load from %08x needs the data cache, which is not emulated\n", addr);
+		return 0;
+	}
 	if (!load_fits(addr))
 	{
-		raise_exception(EXCEP_DBUS_ADDRESS);
+		// raised when the result would land, a tick later
+		m_writes.push_back(pending_write{ 0, PORT_RCU, 1, m_serial, 0, 0, EXCEP_DBUS_ADDRESS });
 		return 0;
 	}
 	switch (bytes)
@@ -31,6 +44,11 @@ u32 nuon_mpe_device::load(u32 addr, int bytes)
 
 void nuon_mpe_device::store(u32 addr, u32 data, int bytes)
 {
+	if (addr < 0x20000000 || addr >= 0x20800000)
+	{
+		logerror("store to %08x needs the data cache, which is not emulated\n", addr);
+		return;
+	}
 	switch (bytes)
 	{
 	case 1: m_program.write_byte(addr, data); break;
@@ -41,18 +59,102 @@ void nuon_mpe_device::store(u32 addr, u32 data, int bytes)
 
 void nuon_mpe_device::execute_mem(const unit_op &op)
 {
+	bool const transfer = op.kind >= MEM_LD_B && op.kind <= MEM_ST_PZ;
+	u8 const mode = op.mode & 0x0f;
+	u32 addr = op.imm;
+	if (transfer && mode == ADDR_REG)
+		addr = m_r[op.a];
+	else if (transfer && (mode == ADDR_XY || mode == ADDR_UV))
+	{
+		// bilinear addressing comes with the pixel operations
+		unsupported(op);
+		return;
+	}
+
 	switch (op.kind)
 	{
 	case MEM_MV_S:
 		queue_write(op.b, (op.mode & MEM_IMM) ? op.imm : m_r[op.a], PORT_MEM, 0);
 		break;
-	case MEM_ST_S:
-		if ((op.mode & 7) == ADDR_REG)
-			store(m_r[op.a], m_r[op.b], 4);
-		else
-			unsupported(op);
+	case MEM_MV_V:
+		for (int i = 0; i < 4; i++)
+			queue_write(op.b + i, m_r[op.a + i], PORT_MEM, 0);
 		break;
+	case MEM_MIRROR:
+		queue_write(op.b, bitswap<32>(m_r[op.a], 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+				16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31), PORT_MEM, 0);
+		break;
+
+	case MEM_LD_B:
+		queue_write(op.b, load(addr, 1) << 24, PORT_MEM, 1);
+		break;
+	case MEM_LD_W:
+		queue_write(op.b, load(addr, 2) << 16, PORT_MEM, 1);
+		break;
+	case MEM_LD_S:
+		queue_write(op.b, load(addr, 4), PORT_MEM, 1);
+		break;
+	case MEM_LD_SV:
+		addr &= ~7U;
+		for (int i = 0; i < 4; i++)
+			queue_write(op.b + i, load(addr + i * 2, 2) << 16, PORT_MEM, 1);
+		break;
+	case MEM_LD_V:
+		addr &= ~15U;
+		for (int i = 0; i < 4; i++)
+			queue_write(op.b + i, load(addr + i * 4, 4), PORT_MEM, 1);
+		break;
+
+	case MEM_ST_S:
+		store(addr, (op.mode & MEM_IMM) ? u32(op.imm2) : m_r[op.b], 4);
+		break;
+	case MEM_ST_SV:
+		addr &= ~7U;
+		for (int i = 0; i < 4; i++)
+			store(addr + i * 2, m_r[op.b + i] >> 16, 2);
+		break;
+	case MEM_ST_V:
+		addr &= ~15U;
+		for (int i = 0; i < 4; i++)
+			store(addr + i * 4, m_r[op.b + i], 4);
+		break;
+
+	case MEM_PUSH:
+	case MEM_POP:
+	{
+		// what goes in the four longs, by form: a vector; three elements and
+		// rz; a scalar, cc, rzi1 or rzi2, and rz
+		u16 regs[4];
+		u8 const v = op.b & 0x1c;
+		switch (op.mode)
+		{
+		case 0: regs[0] = v; regs[1] = v + 1; regs[2] = v + 2; regs[3] = v + 3; break;
+		case 1: regs[0] = v; regs[1] = v + 1; regs[2] = v + 2; regs[3] = REG_CTL + CTL_RZ; break;
+		default:
+			regs[0] = op.b;
+			regs[1] = REG_CTL + CTL_CC;
+			regs[2] = REG_CTL + (op.mode == 2 ? CTL_RZI1 : CTL_RZI2);
+			regs[3] = REG_CTL + CTL_RZ;
+			break;
+		}
+		u32 const sp = m_ctl[CTL_SP];
+		if (op.kind == MEM_PUSH)
+		{
+			for (int i = 0; i < 4; i++)
+				store(sp - 16 + i * 4, regs[i] < REG_CTL ? m_r[regs[i]] : m_ctl[regs[i] - REG_CTL], 4);
+			queue_write(REG_CTL + CTL_SP, sp - 16, PORT_RCU, 0);
+		}
+		else
+		{
+			for (int i = 0; i < 4; i++)
+				queue_write(regs[i], load(sp + i * 4, 4), PORT_MEM, 1);
+			queue_write(REG_CTL + CTL_SP, sp + 16, PORT_RCU, 0);
+		}
+		break;
+	}
+
 	default:
+		// pixel loads and stores come with the pixel operations
 		unsupported(op);
 		break;
 	}
