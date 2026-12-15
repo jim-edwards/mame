@@ -193,8 +193,11 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 		}
 		if (BIT(data, 14))
 			m_was_reset = false;
-		if (BIT(data, 0))
+		if (BIT(data, 0) && m_go)
+		{
 			m_go = false;
+			commit_writes(true);
+		}
 		if (BIT(data, 1))
 			m_go = true;
 		if (BIT(data, 2))
@@ -286,25 +289,27 @@ void nuon_mpe_device::unsupported(const unit_op &op)
 
 void nuon_mpe_device::queue_write(u16 reg, u32 value, u8 port, int late, u32 mask)
 {
-	m_writes.push_back(pending_write{ reg, port, u8(late), m_serial, value, mask });
+	m_writes.push_back(pending_write{ reg, port, u8(late), m_serial, value, mask, 0 });
 }
 
-void nuon_mpe_device::commit_writes()
+void nuon_mpe_device::commit_writes(bool drain)
 {
 	// results due this tick land, in the order they were made; two from
-	// different instructions through the MEM or MUL port collide
+	// different instructions through the MEM or MUL port collide.  When
+	// the MPE stops, everything still on its way lands.
 	u32 mem_serial = 0, mul_serial = 0;
 	bool mem_seen = false, mul_seen = false;
 	u32 excep = 0;
 	auto out = m_writes.begin();
 	for (auto it = m_writes.begin(); it != m_writes.end(); ++it)
 	{
-		if (it->due)
+		if (it->due && !drain)
 		{
 			it->due--;
 			*out++ = *it;
 			continue;
 		}
+		excep |= it->excep;
 		if (it->port == PORT_MEM)
 		{
 			if (mem_seen && mem_serial != it->serial)
@@ -416,6 +421,8 @@ void nuon_mpe_device::step()
 		raise_exception(EXCEP_BREAKPOINT);
 
 	commit_writes();
+	if (!m_go)
+		commit_writes(true);
 
 	if (in_delay_slot)
 	{
