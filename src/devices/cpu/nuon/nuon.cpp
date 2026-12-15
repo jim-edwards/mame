@@ -66,6 +66,7 @@ nuon_mpe_device::nuon_mpe_device(const machine_config &mconfig, const char *tag,
 	, m_iram_size(0)
 	, m_tag_size(0)
 	, m_comm_send(*this)
+	, m_dma_request(*this)
 {
 }
 
@@ -99,6 +100,7 @@ void nuon_mpe_device::local_map(address_map &map)
 void nuon_mpe_device::device_resolve_objects()
 {
 	m_comm_send.resolve();
+	m_dma_request.resolve();
 }
 
 void nuon_mpe_device::device_start()
@@ -145,6 +147,7 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_comm_rx_full));
 	save_item(NAME(m_comm_tx_full));
 	save_item(NAME(m_comm_tx_failed));
+	save_item(NAME(m_dma_active));
 	// TODO: the pending writes are not saved; a state saved between a load
 	// and the tick its result lands loses the result
 }
@@ -171,6 +174,7 @@ void nuon_mpe_device::reset_mpe()
 	m_commctl = 0;
 	m_comm_tx_info = m_comm_rx_info = m_comm_rx_source = 0;
 	m_comm_rx_full = m_comm_tx_full = m_comm_tx_failed = false;
+	m_dma_active[0] = m_dma_active[1] = 0;
 
 	// coming out of reset, MPE 0 runs its instruction ROM and the others
 	// stay halted; configa says which
@@ -191,6 +195,11 @@ u32 nuon_mpe_device::ctl_read(u16 slot)
 		return 0;
 	case CTL_COMMINFO:
 		return (m_comm_rx_info << 16) | m_comm_tx_info;
+	case CTL_MDMACTL:
+	case CTL_ODMACTL:
+		// priority, and the commands still active (the command is taken at
+		// once, so nothing is ever pending)
+		return (m_ctl[slot] & 0x60) | std::min<u8>(m_dma_active[slot == CTL_ODMACTL], 15);
 	case CTL_COMMCTL:
 		return (m_comm_rx_full ? 0x80000000 : 0) | (m_comm_rx_source << 16) | (m_comm_tx_full ? 0x8000 : 0)
 				| (m_comm_tx_failed ? 0x4000 : 0) | m_commctl;
@@ -258,6 +267,22 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 	case CTL_COMMINFO:
 		m_comm_tx_info = data & 0xff;
 		break;
+	case CTL_MDMACTL:
+	case CTL_ODMACTL:
+		m_ctl[slot] = data & 0x60;
+		break;
+	case CTL_MDMACPTR:
+	case CTL_ODMACPTR:
+	{
+		bool const other = slot == CTL_ODMACPTR;
+		m_ctl[slot] = data;
+		m_dma_active[other]++;
+		if (m_dma_request.isnull())
+			dma_done(other);
+		else
+			m_dma_request(m_number, other, data & ~15U);
+		break;
+	}
 	case CTL_COMMCTL:
 		m_commctl = data & 0x400030ff;
 		break;
@@ -348,6 +373,20 @@ bool nuon_mpe_device::comm_receive(u8 from, const u32 *packet, u8 info)
 	m_comm_rx_info = info;
 	m_comm_rx_full = true;
 	return true;
+}
+
+void nuon_mpe_device::dma_done(bool other_bus)
+{
+	if (m_dma_active[other_bus])
+		m_dma_active[other_bus]--;
+}
+
+bool nuon_mpe_device::dma_fits(u32 addr) const
+{
+	// as for loads, and the instruction ROM's 32K window, which reads
+	// zeros on an MPE without one
+	auto const in = [addr] (u32 base, u32 size) { return addr >= base && addr - base < size; };
+	return load_fits(addr) || in(0x20200000, 0x8000);
 }
 
 void nuon_mpe_device::raise_exception(u32 bits)
