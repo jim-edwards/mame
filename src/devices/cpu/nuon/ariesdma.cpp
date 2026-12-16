@@ -87,9 +87,11 @@ enum : u32
 	DMA_READ = 1U << 13
 };
 
+} // anonymous namespace
+
 // the byte offset of pixel (x, y) in a tiled map, from its base; for 4-bit
 // pixels also which nibble
-u32 pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool cluster, bool z_tiles, bool &low_nibble)
+u32 nuon_aries2_device::pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool cluster, bool z_tiles, bool &low_nibble)
 {
 	u32 within;
 	int tile_width;
@@ -129,8 +131,6 @@ u32 pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool cluster, bool z_tiles, 
 		tile = tile_y * (tiles_per_row & 127) + tile_x;
 	return tile * (z_tiles ? 256 : 128) + (z_tiles ? 128 : 0) + within;
 }
-
-} // anonymous namespace
 
 attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command)
 {

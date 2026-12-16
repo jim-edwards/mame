@@ -28,13 +28,29 @@
     The beam position interrupt (intsrc bit 31 on every MPE) comes when
     the counters reach vidVint and vidHint, once a frame.
 
+    The picture is the border color with the main channel over it, then
+    the overlay.  What is shown so far is what the N501's player uses at
+    start-up: a main channel of 32-bit pixels (mode 2) in a cluster map
+    and an overlay of 8-bit pixels through the color lookup table (mode
+    9), each placed by its window, one pixel to four ticks of the 54 MHz
+    video clock, and both fields drawn together.
+
     TODO:
-    - the display fetch, scaling, blending and the screen
+    - the other pixel modes, MPEG frames, and which register picks the
+      cluster layout
+    - scaling (pixHscale and the DMA controller's step registers), the
+      fetch count and offsets, and blending by alpha
     - the sub-picture unit
+    - screen timing from the video registers
 */
 
 #include "emu.h"
 #include "aries.h"
+
+#include "screen.h"
+
+#include <algorithm>
+#include <bit>
 
 #define LOG_VIDEO (1U << 1)
 
@@ -49,13 +65,35 @@ enum : u32
 {
 	VID_CTRL = 0x000,
 	PIX_HSCALE = 0x014,
+	VID_BORDER = 0x080,
 	VID_HCNT = 0x084,
 	VID_HLEN = 0x088,
 	VID_VCNT = 0x08c,
 	VID_VLEN = 0x090,
 	VID_HINT = 0x128,
-	VID_VINT = 0x12c
+	VID_VINT = 0x12c,
+	MAIN_HSTART = 0x094, // a channel's window: first and end tick of a
+	MAIN_HEND = 0x098,   // line, first and last line of a field
+	OVERLAY_HSTART = 0x09c,
+	OVERLAY_HEND = 0x0a0,
+	MAIN_VSTART = 0x0ac,
+	MAIN_VEND = 0x0b0,
+	OVERLAY_VSTART = 0x0b4,
+	OVERLAY_VEND = 0x0b8,
+	CLUT = 0x200         // 256 colors, one a register: Y, Cr, Cb, unused
 };
+
+// vidCtrl
+constexpr u32 CTRL_MAIN_MODE = 0, CTRL_MAIN_ON = 7, CTRL_OVERLAY_ON = 15, CTRL_OVERLAY_MODE = 16;
+
+// a channel's DMA controller registers: the base (in 128-byte units) and
+// the map's width in columns of tiles, a cluster group counting as one
+constexpr u32 CHANNEL_BASE = 0x0, CHANNEL_COLUMNS = 0x8;
+
+// where the picture starts: the tick of a line and the line of a field the
+// N501's BIOS puts its full-screen windows at
+constexpr u32 ACTIVE_HSTART = 0x21f;
+constexpr u32 ACTIVE_VSTART = 0x17;
 
 // the register each mode 2 number writes (mode 1 address), or ~0 for
 // numbers with no register; 0x01 and 0x03 are the second parts of
@@ -226,4 +264,92 @@ bool nuon_aries2_device::dmac_command(u32 command, u32 &result)
 		break;
 	}
 	return true;
+}
+
+// BT.601, video levels
+u32 nuon_aries2_device::ycrcb_to_rgb(u32 ycrcb)
+{
+	int const y = (int(BIT(ycrcb, 24, 8)) - 16) * 298;
+	int const cr = int(BIT(ycrcb, 16, 8)) - 128;
+	int const cb = int(BIT(ycrcb, 8, 8)) - 128;
+	auto const clamp = [] (int v) { return u8(std::clamp((v + 128) >> 8, 0, 255)); };
+	return rgb_t(clamp(y + 409 * cr), clamp(y - 100 * cb - 208 * cr), clamp(y + 516 * cb));
+}
+
+u32 nuon_aries2_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
+{
+	address_space &sdram = space(AS_MAIN_BUS);
+	u32 const ctrl = vdg(VID_CTRL);
+	bitmap.fill(ycrcb_to_rgb(vdg(VID_BORDER) << 8), cliprect);
+
+	// a channel's pixel at (x, y) of its window, or nothing
+	struct channel
+	{
+		bool on;
+		int bits;
+		bool cluster;
+		u32 base, xsize;
+		int x0, x1, y0, y1;
+	};
+	auto const setup = [this] (bool on, u32 mode, int n, u32 hstart, u32 hend, u32 vstart, u32 vend, int main) -> channel
+	{
+		channel c{};
+		if (!on)
+			return c;
+		if (main && mode == 2)
+		{
+			c.bits = 32;
+			c.cluster = true;
+		}
+		else if (!main && mode == 9)
+			c.bits = 8;
+		else
+		{
+			LOGVIDEO("%s channel mode %d not shown\n", main ? "main" : "overlay", mode);
+			return c;
+		}
+		int const tile_width = 128 / c.bits; // pixels across a tile row
+		c.on = true;
+		c.base = m_dmac_channel[n][CHANNEL_BASE] << 7;
+		c.xsize = BIT(m_dmac_channel[n][CHANNEL_COLUMNS], 0, 10) * tile_width * (c.cluster ? 2 : 1) / 8;
+		c.x0 = (int(vdg(hstart)) - int(ACTIVE_HSTART)) / 4;
+		c.x1 = (int(vdg(hend)) - int(ACTIVE_HSTART)) / 4;
+		c.y0 = (int(vdg(vstart)) - int(ACTIVE_VSTART)) * 2;
+		c.y1 = (int(vdg(vend)) - int(ACTIVE_VSTART)) * 2 + 1;
+		return c;
+	};
+	channel const layers[2] = {
+		setup(BIT(ctrl, CTRL_MAIN_ON), BIT(ctrl, CTRL_MAIN_MODE, 5), 0, MAIN_HSTART, MAIN_HEND, MAIN_VSTART, MAIN_VEND, 1),
+		setup(BIT(ctrl, CTRL_OVERLAY_ON), BIT(ctrl, CTRL_OVERLAY_MODE, 5), 1, OVERLAY_HSTART, OVERLAY_HEND, OVERLAY_VSTART, OVERLAY_VEND, 0) };
+
+	for (channel const &c : layers)
+	{
+		if (!c.on)
+			continue;
+		int const top = std::max(cliprect.min_y, c.y0), bottom = std::min(cliprect.max_y, c.y1);
+		int const left = std::max(cliprect.min_x, c.x0), right = std::min(cliprect.max_x, c.x1 - 1);
+		for (int y = top; y <= bottom; y++)
+		{
+			u32 *const dest = &bitmap.pix(y);
+			for (int x = left; x <= right; x++)
+			{
+				u32 const mx = x - c.x0, my = y - c.y0;
+				bool low;
+				u32 const addr = c.base + pixel_offset(c.xsize, mx, my, c.bits, c.cluster, false, low);
+				if (c.bits == 32)
+				{
+					u32 const pixel = sdram.read_dword(addr);
+					dest[x] = ycrcb_to_rgb(BIT(mx, 0) ? std::rotl<u32>(pixel, 16) : pixel);
+				}
+				else
+				{
+					// a color of all zeros is transparent
+					u32 const color = vdg(CLUT + sdram.read_byte(addr));
+					if (color & 0xffffff00)
+						dest[x] = ycrcb_to_rgb(color);
+				}
+			}
+		}
+	}
+	return 0;
 }
