@@ -466,7 +466,23 @@ ROM_START( n501 )
 	ROM_LOAD( "dvd-n501_xaa_ver1.2.nic5",  0x000, 0x100, CRC(1afb3e8f) SHA1(7284b1fb1394842edb97fe2decaf0e71a0643b35) )
 ROM_END
 
+// the firmware the official update disc writes (BIOS and HAL 1.3.52.00)
+ROM_START( n501u )
+	ROM_REGION( 0x40000, "maincpu", 0 )
+	ROM_LOAD( "dvd-n501_xaa_ver1.2.mic2", 0x00000, 0x40000, CRC(7308046b) SHA1(c33a77aa12908a9506495a67488349f536eee0b9) )
+
+	ROM_REGION32_BE( 0x200000, "nuon", 0 )
+	ROM_LOAD( "dvd-n501_xaa_update.nic11", 0x000000, 0x200000, CRC(bc425c42) SHA1(4bd84d678230a1909bab2aab5cef765bac2b68bb) )
+
+	ROM_REGION( 0x6000, "upd", ROMREGION_ERASE00 )
+	ROM_LOAD( "upd78f0233.flash", 0x0000, 0x6000, NO_DUMP ) // undumped internal flash ROM
+
+	ROM_REGION( 0x100, "ks24c021", 0 ) // serial EEPROM
+	ROM_LOAD( "dvd-n501_xaa_ver1.2.nic5",  0x000, 0x100, CRC(1afb3e8f) SHA1(7284b1fb1394842edb97fe2decaf0e71a0643b35) )
+ROM_END
+
 } // anonymous namespace
 
 
 SYST( 2001, n501, 0, 0, n501, n501, n5xx_state, empty_init, "Samsung", "Samsung NUON Enhanced DVD Player / DVD-N501", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
+SYST( 2001, n501u, n501, 0, n501, n501, n5xx_state, empty_init, "Samsung", "Samsung NUON Enhanced DVD Player / DVD-N501 (BIOS 1.3.52)", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
