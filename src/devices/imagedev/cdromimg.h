@@ -64,6 +64,7 @@ public:
 	uint32_t get_track_index(uint32_t frame) const;
 	uint32_t get_track_start(uint32_t track) const;
 	bool read_data(uint32_t lbasector, void *buffer, uint32_t datatype, bool phys=false);
+	uint32_t get_dvd_sector_count() const;
 	bool read_subcode(uint32_t lbasector, void *buffer, bool phys=false);
 	int get_adr_control(int track) const;
 	const cdrom_file::toc &get_toc() const;
