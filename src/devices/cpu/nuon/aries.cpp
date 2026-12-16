@@ -36,8 +36,8 @@
     - the Communication Bus units: video output (id 65) beyond its
       counters, video input (66), audio (67), debug (68), miscellaneous IO
       (69) beyond its timers, ROM bus (70), DMA controller (71), external
-      host (72), BDU (73), coded data interface (74) and serial peripheral
-      bus (75); bus arbitration and latency
+      host (72), BDU (73) and serial peripheral bus (75); bus arbitration
+      and latency
     - Main Bus and Other Bus DMA
     - what the Other Bus IO area holds
     - the boot: MPE 0 starts in its instruction ROM and the others halted
@@ -178,6 +178,8 @@ void nuon_aries2_device::device_start()
 
 	m_ctrl_exchange.resolve();
 	m_ctrl_reset.resolve();
+	cdi_start();
+
 	m_ctrl_timer = timer_alloc(FUNC(nuon_aries2_device::ctrl_done), this);
 	m_ctrl_forward_timer = timer_alloc(FUNC(nuon_aries2_device::ctrl_forward), this);
 	save_item(NAME(m_ctrl_tx));
@@ -212,6 +214,8 @@ void nuon_aries2_device::device_reset()
 	}
 	m_ctrl_shared = 0;
 	m_ctrl_busy = false;
+
+	cdi_reset();
 }
 
 // MPE n's local memory, as the buses see it at 20000000 + n * 00800000
@@ -256,6 +260,8 @@ bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 inf
 		attotime const sent = from < 4 ? m_mpe[from]->local_time() : machine().time();
 		return m_mpe[target]->comm_receive(from, packet, info, sent + m_mpe[target]->clocks_to_attotime(5));
 	}
+	if (target == COMM_CODED_DATA)
+		return cdi_command(from, packet, info);
 	if (target < COMM_VIDEO_OUT || target >= COMM_VIDEO_OUT + IO_UNITS)
 	{
 		LOGCOMM("%s: packet for unit %02x, which does not exist: %08x %08x %08x %08x\n", machine().describe_context(), target,
@@ -305,12 +311,12 @@ bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 inf
 // A unit's answer to an MPE.  It arrives 18 ticks after the request was
 // sent: the request and the answer cross the bus, and the unit takes the
 // rest (fitted to nuon-probe's time base test on an N501).
-bool nuon_aries2_device::comm_answer(u8 from, u8 unit, u32 first, u32 second)
+bool nuon_aries2_device::comm_answer(u8 from, u8 unit, u32 first, u32 second, u8 info)
 {
 	if (from >= 4)
 		return true;
 	u32 const reply[4] = { first, second, 0, 0 };
-	return m_mpe[from]->comm_receive(unit, reply, 0, m_mpe[from]->local_time() + m_mpe[from]->clocks_to_attotime(18));
+	return m_mpe[from]->comm_receive(unit, reply, info, m_mpe[from]->local_time() + m_mpe[from]->clocks_to_attotime(18));
 }
 
 u32 nuon_aries2_device::io_read(u8 from, u8 unit, u32 reg)
