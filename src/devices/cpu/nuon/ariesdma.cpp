@@ -27,7 +27,9 @@
     Tiles run across, then down, as many to a row as the map's width
     needs, counted mod 128.  With the cluster bit, groups of 2 x 2 tiles
     run across and down instead, the tiles in a group in the order
-    (x ^ y, y).  Pixels with Z (types 5 and 6) have a tile of Zs before
+    (x ^ y, y), and it is the groups in a row that are counted mod 128 (a
+    720-wide 32-bit map needs this: the N501's player draws its start-up
+    screen in one).  Pixels with Z (types 5 and 6) have a tile of Zs before
     each tile of pixels, each Z where its pixel is with byte address bit 2
     inverted, and a 32-bit Z's halves swapped as its pixel's are.  The
     map's base is added.
@@ -117,14 +119,14 @@ u32 pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool cluster, bool z_tiles, 
 		break;
 	}
 
-	u32 const tiles_per_row = (xsize * 8 / tile_width) & 127;
+	u32 const tiles_per_row = xsize * 8 / tile_width;
 	u32 const tile_x = x / tile_width, tile_y = y >> 3;
 	u32 tile;
 	if (cluster)
-		tile = ((tile_y >> 1) * (tiles_per_row >> 1) + (tile_x >> 1)) * 4
+		tile = ((tile_y >> 1) * ((tiles_per_row >> 1) & 127) + (tile_x >> 1)) * 4
 				+ ((BIT(tile_x, 0) ^ BIT(tile_y, 0)) | (BIT(tile_y, 0) << 1));
 	else
-		tile = tile_y * tiles_per_row + tile_x;
+		tile = tile_y * (tiles_per_row & 127) + tile_x;
 	return tile * (z_tiles ? 256 : 128) + (z_tiles ? 128 : 0) + within;
 }
 
