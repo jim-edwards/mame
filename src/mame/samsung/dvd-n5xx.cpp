@@ -295,6 +295,7 @@ Emulation status of the other chips
 
 #include "emu.h"
 
+#include "bus/nuon_ctrl/ctrl.h"
 #include "cpu/nuon/aries.h"
 #include "cpu/tlcs900/tmp91c219.h"
 #include "cpu/upd78k/upd78k0.h"
@@ -317,7 +318,8 @@ public:
 	n5xx_state(const machine_config &mconfig, device_type type, const char *tag) :
 		driver_device(mconfig, type, tag),
 		m_maincpu(*this, "maincpu"),
-		m_nuon(*this, "nuon")
+		m_nuon(*this, "nuon"),
+		m_ctrl(*this, "ctrl%u", 1U)
 	{ }
 
 	void n501(machine_config &config);
@@ -325,12 +327,16 @@ public:
 private:
 	required_device<tmp91c219_device> m_maincpu;
 	required_device<nuon_aries2_device> m_nuon;
+	required_device_array<nuon_control_port_device, 2> m_ctrl;
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
 	// where a quickloaded program goes in Main Bus SDRAM, and the loader
 	static constexpr u32 QUICKLOAD_BASE = 0x40400000, QUICKLOAD_LOADER = QUICKLOAD_BASE - 0x100;
 	DECLARE_QUICKLOAD_LOAD_MEMBER(quickload_cb);
+
+	bool ctrl_exchange(int port, bool command, u32 data, u32 &answer) { return m_ctrl[port]->exchange(command, data, answer); }
+	void ctrl_reset(int port) { m_ctrl[port]->reset_devices(); }
 	TIMER_CALLBACK_MEMBER(quickload_start);
 	emu_timer *m_quickload_timer = nullptr;
 
@@ -499,6 +505,10 @@ void n5xx_state::n501(machine_config &config)
 	config.set_perfect_quantum("nuon:mpe0");
 	m_nuon->set_addrmap(nuon_aries2_device::AS_MAIN_BUS, &n5xx_state::nuon_main_map);
 	m_nuon->set_addrmap(nuon_aries2_device::AS_OTHER_BUS, &n5xx_state::nuon_other_map);
+	m_nuon->set_ctrl_exchange(FUNC(n5xx_state::ctrl_exchange));
+	m_nuon->set_ctrl_reset(FUNC(n5xx_state::ctrl_reset));
+	NUON_CONTROL_PORT(config, m_ctrl[0], nuon_control_port_devices, "gamepad");
+	NUON_CONTROL_PORT(config, m_ctrl[1], nuon_control_port_devices, nullptr);
 
 	UPD78053(config, "upd", 5_MHz_XTAL); // actually uPD78F0233
 
