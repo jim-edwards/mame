@@ -266,7 +266,9 @@ u32 nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 	}
 	bool const z_moves = z && zcmp != 7;
 
-	// with DUP, every pixel comes from the first long; a direct command
+	// with DUP, every pixel comes from the first long, a narrower pixel
+	// from its low bits (the SDK's 2D library fills 8-bit maps with the
+	// color there); a direct command
 	// carries its pixels in place of the internal address: in the upper
 	// half, one 16-bit pixel or two 8-bit or four 4-bit ones in turn, with
 	// a 16-bit Z in the lower half; a 32-bit pixel fills the long, and is
@@ -286,7 +288,12 @@ u32 nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 			}
 		}
 		if (dup)
-			k = mpe_bits == 64 ? 0 : k % (32 / mpe_bits);
+		{
+			// a pixel narrower than a long is the long's low bits
+			u64 const first = mpe_bits == 64 ? (u64(bus.read_dword(internal)) << 32) | bus.read_dword(internal + 4)
+					: bus.read_dword(internal);
+			return mpe_bits >= 32 ? first : BIT(first, 0, mpe_bits);
+		}
 		u32 const bit = k * mpe_bits;
 		u32 const addr = internal + (bit >> 5) * 4;
 		if (mpe_bits == 64)
