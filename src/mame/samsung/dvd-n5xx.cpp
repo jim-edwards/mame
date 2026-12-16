@@ -355,6 +355,10 @@ private:
 	void sic1_w(offs_t offset, uint8_t data);
 	void sic1_servo_command(uint8_t command, uint16_t data);
 	uint16_t sic1_servo_read(uint16_t address);
+	uint8_t sic1_data_r(uint8_t reg);
+	void track_jump(int tracks);
+	TIMER_CALLBACK_MEMBER(sector_tick);
+	emu_timer *m_sector_timer = nullptr;
 
 	// the deck: tray and sled
 	uint8_t host_port1_r();
@@ -394,10 +398,17 @@ private:
 	uint16_t m_sic1_command[0x60]{}; // the servo commands' last data
 	uint16_t m_sic1_address = 0;
 	std::unique_ptr<uint16_t[]> m_sic1_ram;
+	uint8_t m_sic1_reg[0xa0]{};
+	uint8_t m_dsp_irq[2]{};  // 4a, 4b
+	uint32_t m_psn = 0x2d000; // the sector under the pickup
 
 	static constexpr int TRAY_TRAVEL = 100; // ticks of 10ms
 	static constexpr int SLED_TRAVEL = 300;
-	static constexpr attotime FG_PERIOD = attotime::from_usec(5120); // at the speed the program wants for a DVD's inner tracks
+	// FG periods in the middle of the windows the program wants at the inner
+	// tracks: timer B0 counts 6.4us ticks, 0x104-0x16e for a DVD, 0x2b5-0x3a5 for a CD
+	static constexpr attotime FG_PERIOD_DVD = attotime::from_usec(2000);
+	static constexpr attotime FG_PERIOD_CD = attotime::from_usec(5120);
+	attotime fg_period() const { return BIT(m_sic1_command[0x08], 10) ? FG_PERIOD_CD : FG_PERIOD_DVD; }
 	int m_tray = 0;      // 0 closed, TRAY_TRAVEL open
 	uint8_t m_tray_motor = 0;
 	int m_sled = 50;     // 0 at the inner limit
@@ -426,7 +437,12 @@ void n5xx_state::machine_start()
 	m_deck_timer = timer_alloc(FUNC(n5xx_state::deck_tick), this);
 	m_deck_timer->adjust(attotime::from_msec(10), 0, attotime::from_msec(10));
 	m_fg_timer = timer_alloc(FUNC(n5xx_state::spindle_fg), this);
-	m_fg_timer->adjust(FG_PERIOD / 2, 0);
+	m_sector_timer = timer_alloc(FUNC(n5xx_state::sector_tick), this);
+	m_sector_timer->adjust(attotime::from_hz(676), 0, attotime::from_hz(676));
+	save_item(NAME(m_sic1_reg));
+	save_item(NAME(m_dsp_irq));
+	save_item(NAME(m_psn));
+	m_fg_timer->adjust(fg_period() / 2, 0);
 	save_item(NAME(m_tray));
 	save_item(NAME(m_tray_motor));
 	save_item(NAME(m_sled));
@@ -537,8 +553,12 @@ uint8_t n5xx_state::sic1_r(offs_t offset)
 		if (!machine().side_effects_disabled())
 			m_sic1_byte ^= 1;
 	}
-	else if (!machine().side_effects_disabled())
-		LOG("%s: SIC1 register %02x read\n", machine().describe_context(), m_sic1_index);
+	else if (m_sic1_index < 0xa0)
+	{
+		data = sic1_data_r(m_sic1_index);
+		if (!machine().side_effects_disabled())
+			LOG("%s: SIC1 register %02x read %02x\n", machine().describe_context(), m_sic1_index, data);
+	}
 	return data;
 }
 
@@ -559,7 +579,67 @@ void n5xx_state::sic1_w(offs_t offset, uint8_t data)
 		}
 	}
 	else
+	{
 		LOG("%s: SIC1 register %02x = %02x\n", machine().describe_context(), m_sic1_index, data);
+		m_sic1_reg[m_sic1_index] = data;
+	}
+}
+
+// The data processor's byte registers, as far as the MIC2 program reads them.
+// On each sector it pulls DSPIRQ (INT0) low; the program reads 4a and 4b to
+// see why.  For a DVD, 4a bit 7 means a sector ID has been read: 4c is its
+// status (bit 7 an error), 60 bit 0 the layer and 61-63 the sector number.
+uint8_t n5xx_state::sic1_data_r(uint8_t reg)
+{
+	switch (reg)
+	{
+	case 0x4a:
+	{
+		uint8_t const data = m_dsp_irq[0];
+		if (!machine().side_effects_disabled())
+			m_dsp_irq[0] = 0;
+		return data;
+	}
+	case 0x4b:
+	{
+		uint8_t const data = m_dsp_irq[1];
+		if (!machine().side_effects_disabled())
+			m_dsp_irq[1] = 0;
+		return data;
+	}
+	case 0x4c: return 0x00;
+	case 0x60: return BIT(m_psn, 24);
+	case 0x61: return BIT(m_psn, 16, 8);
+	case 0x62: return BIT(m_psn, 8, 8);
+	case 0x63: return BIT(m_psn, 0, 8);
+	}
+	return m_sic1_reg[reg];
+}
+
+// A DVD's track spirals out from radius 24mm, where the data zone starts at
+// sector 30000, 0.74um a turn; a sector is 5.15mm of track.
+void n5xx_state::track_jump(int tracks)
+{
+	constexpr double R0 = 24.0, PITCH = 0.74e-3, SECTOR = 5.1455;
+	double const r = std::sqrt(std::max(R0 * R0 + (double(m_psn) - 0x30000) * PITCH * SECTOR / M_PI, 1.0));
+	double const per_turn = 2.0 * M_PI * r / SECTOR;
+	int64_t const psn = int64_t(m_psn) + int64_t(tracks * per_turn);
+	m_psn = uint32_t(std::clamp<int64_t>(psn, 0x20000, 0x26054f));
+	LOG("track jump %d to sector %x\n", tracks, m_psn);
+}
+
+// While the disc turns under a focused, tracking pickup, a sector passes
+// every 1/676s (a DVD at 1x)
+TIMER_CALLBACK_MEMBER(n5xx_state::sector_tick)
+{
+	m_maincpu->set_input_line(TLCS900_INT0, ASSERT_LINE);
+	if (spindle_on() && focus_locked())
+	{
+		m_psn++;
+		m_dsp_irq[0] |= 0x80;
+		m_maincpu->set_input_line(TLCS900_INT0, CLEAR_LINE);
+		m_maincpu->set_input_line(TLCS900_INT0, ASSERT_LINE);
+	}
 }
 
 // What the servo measures.  The program trims the RF amplifier's offsets
@@ -599,6 +679,11 @@ void n5xx_state::sic1_servo_command(uint8_t command, uint16_t data)
 		// the mode, in the top byte: after a reset the program waits until it
 		// reads back in the bottom byte of 1000
 		m_sic1_ram[0x1000] = data >> 8;
+		break;
+
+	case 0x05:
+		// a track jump: bits 0-7 the number of tracks, bit 15 set for inwards
+		track_jump(BIT(data, 15) ? -int(data & 0xff) : int(data & 0xff));
 		break;
 
 	case 0x1e:
@@ -679,14 +764,16 @@ void n5xx_state::rf_write(uint8_t reg, uint8_t data)
 
 // The RF level (RFO, on AN3), 10 bits.  During a focus sweep the lens passes
 // through focus on the disc, and the level rises while it does.  The MIC2
-// program takes a broad, high peak for a DVD.
+// program samples it about every 31us, and takes a peak more than 0x8f above
+// the resting level for 10 to 100 samples, and never above 0x2bc, for a DVD;
+// a longer or higher one is a CD.
 uint16_t n5xx_state::rfo_r()
 {
 	if (!m_focus_sweep.is_never())
 	{
 		attotime const since = machine().time() - m_focus_sweep;
-		if (since >= attotime::from_msec(5) && since < attotime::from_msec(60))
-			return 0x300;
+		if (since >= attotime::from_usec(5000) && since < attotime::from_usec(6500))
+			return 0x260;
 	}
 	return 0x100;
 }
@@ -711,7 +798,7 @@ TIMER_CALLBACK_MEMBER(n5xx_state::spindle_fg)
 	{
 		m_maincpu->set_input_line(TLCS900_INT5, CLEAR_LINE);
 		m_maincpu->tb0in1_w(0);
-		m_fg_timer->adjust(FG_PERIOD / 2, 0);
+		m_fg_timer->adjust(fg_period() / 2, 0);
 	}
 	else
 	{
@@ -720,7 +807,7 @@ TIMER_CALLBACK_MEMBER(n5xx_state::spindle_fg)
 			m_maincpu->set_input_line(TLCS900_INT5, ASSERT_LINE);
 			m_maincpu->tb0in1_w(1);
 		}
-		m_fg_timer->adjust(FG_PERIOD / 2, 1);
+		m_fg_timer->adjust(fg_period() / 2, 1);
 	}
 }
 
