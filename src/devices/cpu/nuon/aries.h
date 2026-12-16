@@ -33,6 +33,14 @@ public:
 	// the picture the video output unit sends (ariesvideo.cpp)
 	u32 screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
+	// the two controller ports (ariesctrl.cpp): a word clocked out to a
+	// port, a command or data, and whether a device answered and with
+	// what; and 34 bits of ones, which reset the port's devices
+	using ctrl_exchange_delegate = device_delegate<bool (int port, bool command, u32 data, u32 &answer)>;
+	using ctrl_reset_delegate = device_delegate<void (int port)>;
+	template <typename... T> void set_ctrl_exchange(T &&... args) { m_ctrl_exchange.set(std::forward<T>(args)...); }
+	template <typename... T> void set_ctrl_reset(T &&... args) { m_ctrl_reset.set(std::forward<T>(args)...); }
+
 protected:
 	// device_t implementation
 	virtual void device_start() override ATTR_COLD;
@@ -89,6 +97,12 @@ private:
 	u32 video_vlen();
 	u32 &vdg(u32 reg) { return m_io[0][reg & (IO_REGS - 1)]; }
 
+	// the controller interface, in the miscellaneous IO unit
+	u32 ctrl_read(u32 reg);
+	void ctrl_write(u32 reg, u32 data);
+	TIMER_CALLBACK_MEMBER(ctrl_done);
+	TIMER_CALLBACK_MEMBER(ctrl_forward);
+
 	// the miscellaneous IO unit (69) and its system timers
 	u32 &misc(u32 reg) { return m_io[4][reg & (IO_REGS - 1)]; }
 	TIMER_CALLBACK_MEMBER(system_timer);
@@ -108,6 +122,18 @@ private:
 	u32 m_io_packed[IO_UNITS][64];   // four-at-a-time writes, by number
 	emu_timer *m_system_timer[3];
 	emu_timer *m_video_beam;
+
+	ctrl_exchange_delegate m_ctrl_exchange;
+	ctrl_reset_delegate m_ctrl_reset;
+	emu_timer *m_ctrl_timer;
+	emu_timer *m_ctrl_forward_timer;
+	u32 m_ctrl_tx[2];        // the word to send on each port
+	bool m_ctrl_tx_command[2];
+	bool m_ctrl_tx_pending[2];
+	u32 m_ctrl_rx[2];        // the word received
+	u32 m_ctrl_flags[2];     // rxFull, rxNull, rxOverflow
+	u32 m_ctrl_shared;       // commSend, commID, preScale
+	bool m_ctrl_busy;
 
 	// the DMA controller's registers: its own, and the video channels'
 	// (0 main, 1 overlay, 2 sub-picture, 3 sub-picture highlight)
