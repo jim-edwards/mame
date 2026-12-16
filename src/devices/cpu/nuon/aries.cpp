@@ -166,6 +166,8 @@ void nuon_aries2_device::device_start()
 	save_item(NAME(m_io_packed));
 	save_item(NAME(m_dmac));
 	save_item(NAME(m_dmac_channel));
+	save_item(NAME(m_dmac_semaphore));
+	save_item(NAME(m_dmac_semaphore_reg));
 
 	for (auto &t : m_system_timer)
 		t = timer_alloc(FUNC(nuon_aries2_device::system_timer), this);
@@ -179,6 +181,8 @@ void nuon_aries2_device::device_reset()
 	std::fill(&m_io_packed[0][0], &m_io_packed[0][0] + IO_UNITS * 64, 0);
 	std::fill(std::begin(m_dmac), std::end(m_dmac), 0);
 	std::fill(&m_dmac_channel[0][0], &m_dmac_channel[0][0] + 4 * 16, 0);
+	std::fill(std::begin(m_dmac_semaphore), std::end(m_dmac_semaphore), 0);
+	m_dmac_semaphore_reg = 0;
 	for (auto &t : m_system_timer)
 		t->adjust(attotime::never);
 	m_video_beam->adjust(attotime::never);
@@ -216,8 +220,9 @@ void nuon_aries2_device::other_io_w(offs_t offset, u32 data, u32 mem_mask)
 // a packet back to the sender with the register address in bits 31-16 of
 // the first long and the value in the second.  A unit that cannot answer
 // yet (the sender's receive buffer is full) refuses the request.  The
-// DMA controller takes four writes a packet, each long one (see
-// dmac_write); other units' four-at-a-time writes are kept by number.
+// DMA controller takes four commands a packet, each long one, and answers
+// the first that asks for an answer (see dmac_command); other units'
+// four-at-a-time writes are kept by number.
 bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 info)
 {
 	if (target < 4)
@@ -233,11 +238,20 @@ bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 inf
 		return true;
 	}
 
-	if (target == COMM_DMA && !BIT(packet[0], 31))
+	if (target == COMM_DMA)
 	{
+		bool answered = false;
+		u32 answer = 0;
 		for (int i = 0; i < 4; i++)
-			dmac_write(packet[i]);
-		return true;
+		{
+			u32 result;
+			if ((!answered || !BIT(packet[i], 31)) && dmac_command(packet[i], result) && !answered)
+			{
+				answered = true;
+				answer = result;
+			}
+		}
+		return !answered || comm_answer(from, target, answer, 0);
 	}
 	if (BIT(packet[0], 30, 2) == 1)
 	{
@@ -260,14 +274,18 @@ bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 inf
 		io_write(target, reg, packet[1]);
 		return true;
 	}
-	u32 const value = io_read(from, target, reg);
+	return comm_answer(from, target, reg << 16, io_read(from, target, reg));
+}
+
+// A unit's answer to an MPE.  It arrives 18 ticks after the request was
+// sent: the request and the answer cross the bus, and the unit takes the
+// rest (fitted to nuon-probe's time base test on an N501).
+bool nuon_aries2_device::comm_answer(u8 from, u8 unit, u32 first, u32 second)
+{
 	if (from >= 4)
 		return true;
-	// the reply arrives 18 ticks after the request was sent: the request
-	// and the reply cross the bus, and the unit takes the rest (fitted to
-	// nuon-probe's time base test on an N501)
-	u32 const reply[4] = { reg << 16, value, 0, 0 };
-	return m_mpe[from]->comm_receive(target, reply, 0, m_mpe[from]->local_time() + m_mpe[from]->clocks_to_attotime(18));
+	u32 const reply[4] = { first, second, 0, 0 };
+	return m_mpe[from]->comm_receive(unit, reply, 0, m_mpe[from]->local_time() + m_mpe[from]->clocks_to_attotime(18));
 }
 
 u32 nuon_aries2_device::io_read(u8 from, u8 unit, u32 reg)

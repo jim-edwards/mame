@@ -62,6 +62,7 @@ private:
 	// registers (longs, by register address / 4)
 	static constexpr unsigned IO_UNITS = 11, IO_REGS = 0x400;
 	bool comm_send(u8 from, u8 target, const u32 *packet, u8 info);
+	bool comm_answer(u8 from, u8 unit, u32 first, u32 second);
 	u32 io_read(u8 from, u8 unit, u32 reg);
 	void io_write(u8 unit, u32 reg, u32 data);
 	u32 misc_io_read(u32 reg);
@@ -71,7 +72,7 @@ private:
 	u32 video_out_read(u8 from, u32 reg);
 	void video_out_write(u32 reg, u32 data);
 	void video_out_write_mode2(u32 packed);
-	void dmac_write(u32 packed);
+	bool dmac_command(u32 command, u32 &result);
 	TIMER_CALLBACK_MEMBER(video_beam);
 	void start_video_beam();
 	u32 video_hlen();
@@ -102,6 +103,8 @@ private:
 	// (0 main, 1 overlay, 2 sub-picture, 3 sub-picture highlight)
 	u32 m_dmac[64];
 	u32 m_dmac_channel[4][16];
+	u8 m_dmac_semaphore[256];
+	u8 m_dmac_semaphore_reg;
 };
 
 DECLARE_DEVICE_TYPE(NUON_ARIES2, nuon_aries2_device)
