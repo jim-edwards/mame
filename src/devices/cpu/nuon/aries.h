@@ -58,10 +58,32 @@ private:
 	u32 dma_internal(u8 mpe, u32 flags, u32 addr) const;
 	bool dma_fits(u32 addr) const;
 
-	// the Communication Bus
+	// the Communication Bus and the IO units on it, which hold their
+	// registers (longs, by register address / 4)
+	static constexpr unsigned IO_UNITS = 11, IO_REGS = 0x400;
 	bool comm_send(u8 from, u8 target, const u32 *packet, u8 info);
-	u32 video_out_read(u8 from, u32 reg);
+	u32 io_read(u8 from, u8 unit, u32 reg);
+	void io_write(u8 unit, u32 reg, u32 data);
 	u32 misc_io_read(u32 reg);
+	void misc_io_write(u32 reg, u32 data);
+
+	// the video output unit (ariesvideo.cpp)
+	u32 video_out_read(u8 from, u32 reg);
+	void video_out_write(u32 reg, u32 data);
+	void video_out_write_mode2(u32 packed);
+	void dmac_write(u32 packed);
+	TIMER_CALLBACK_MEMBER(video_beam);
+	void start_video_beam();
+	u32 video_hlen();
+	u32 video_vlen();
+	u32 &vdg(u32 reg) { return m_io[0][reg & (IO_REGS - 1)]; }
+
+	// the miscellaneous IO unit (69) and its system timers
+	u32 &misc(u32 reg) { return m_io[4][reg & (IO_REGS - 1)]; }
+	TIMER_CALLBACK_MEMBER(system_timer);
+	void start_system_timer(int n);
+	u32 system_timer_count(int n);
+	attotime system_timer_period(int n);
 
 	address_space_config m_main_bus_config;
 	address_space_config m_other_bus_config;
@@ -70,6 +92,16 @@ private:
 
 	// when the Main Bus, and each MPE's Other Bus transfers, are free again
 	attotime m_main_bus_free, m_other_bus_free[4];
+
+	u32 m_io[IO_UNITS][IO_REGS];
+	u32 m_io_packed[IO_UNITS][64];   // four-at-a-time writes, by number
+	emu_timer *m_system_timer[3];
+	emu_timer *m_video_beam;
+
+	// the DMA controller's registers: its own, and the video channels'
+	// (0 main, 1 overlay, 2 sub-picture, 3 sub-picture highlight)
+	u32 m_dmac[64];
+	u32 m_dmac_channel[4][16];
 };
 
 DECLARE_DEVICE_TYPE(NUON_ARIES2, nuon_aries2_device)

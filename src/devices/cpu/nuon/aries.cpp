@@ -79,10 +79,14 @@ enum : u8
 	COMM_SERIAL_BUS = 0x4b
 };
 
-// video timing as an N501's BIOS leaves it (NTSC): 54 MHz ticks per
-// line, and lines before the line counter wraps
-constexpr u32 VIDEO_HLEN = 3432;
-constexpr u32 VIDEO_VLEN = 525;
+// miscellaneous IO registers
+enum : u32
+{
+	MISC_TIMER_PRESCALE = 0x000,
+	MISC_TIMER0 = 0x001,
+	MISC_TIMER1 = 0x002,
+	MISC_TIMER2 = 0x003
+};
 
 } // anonymous namespace
 
@@ -158,11 +162,26 @@ void nuon_aries2_device::device_start()
 {
 	save_item(NAME(m_main_bus_free));
 	save_item(NAME(m_other_bus_free));
+	save_item(NAME(m_io));
+	save_item(NAME(m_io_packed));
+	save_item(NAME(m_dmac));
+	save_item(NAME(m_dmac_channel));
+
+	for (auto &t : m_system_timer)
+		t = timer_alloc(FUNC(nuon_aries2_device::system_timer), this);
+	m_video_beam = timer_alloc(FUNC(nuon_aries2_device::video_beam), this);
 }
 
 void nuon_aries2_device::device_reset()
 {
 	m_main_bus_free = attotime::zero;
+	std::fill(&m_io[0][0], &m_io[0][0] + IO_UNITS * IO_REGS, 0);
+	std::fill(&m_io_packed[0][0], &m_io_packed[0][0] + IO_UNITS * 64, 0);
+	std::fill(std::begin(m_dmac), std::end(m_dmac), 0);
+	std::fill(&m_dmac_channel[0][0], &m_dmac_channel[0][0] + 4 * 16, 0);
+	for (auto &t : m_system_timer)
+		t->adjust(attotime::never);
+	m_video_beam->adjust(attotime::never);
 	std::fill(std::begin(m_other_bus_free), std::end(m_other_bus_free), attotime::zero);
 }
 
@@ -190,10 +209,15 @@ void nuon_aries2_device::other_io_w(offs_t offset, u32 data, u32 mem_mask)
 }
 
 // A packet on the Communication Bus.  MPEs take it into their receive
-// buffer.  An IO unit takes a packet with a register number in its first
-// long as a read, and answers with the value in the second long of a
-// packet back to the sender.  A unit that cannot answer yet (the
-// sender's receive buffer is full) refuses the request.
+// buffer.  The IO units take commands: the first long holds a register
+// address in bits 15-0 and, in bit 31, whether to write the second long
+// to it or read it; the video output unit also takes up to four 24-bit
+// writes in one packet (bit 30 set, bit 31 clear).  A read is answered by
+// a packet back to the sender with the register address in bits 31-16 of
+// the first long and the value in the second.  A unit that cannot answer
+// yet (the sender's receive buffer is full) refuses the request.  The
+// DMA controller takes four writes a packet, each long one (see
+// dmac_write); other units' four-at-a-time writes are kept by number.
 bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 info)
 {
 	if (target < 4)
@@ -202,54 +226,138 @@ bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 inf
 		attotime const sent = from < 4 ? m_mpe[from]->local_time() : machine().time();
 		return m_mpe[target]->comm_receive(from, packet, info, sent + m_mpe[target]->clocks_to_attotime(5));
 	}
-
-	u32 value;
-	switch (target)
+	if (target < COMM_VIDEO_OUT || target >= COMM_VIDEO_OUT + IO_UNITS)
 	{
-	case COMM_VIDEO_OUT:
-		value = video_out_read(from, packet[0]);
-		break;
-	case COMM_MISC_IO:
-		value = misc_io_read(packet[0]);
-		break;
-	default:
-		LOGCOMM("%s: packet for unit %02x not emulated: %08x %08x %08x %08x\n", machine().describe_context(), target,
+		LOGCOMM("%s: packet for unit %02x, which does not exist: %08x %08x %08x %08x\n", machine().describe_context(), target,
 				packet[0], packet[1], packet[2], packet[3]);
 		return true;
 	}
+
+	if (target == COMM_DMA && !BIT(packet[0], 31))
+	{
+		for (int i = 0; i < 4; i++)
+			dmac_write(packet[i]);
+		return true;
+	}
+	if (BIT(packet[0], 30, 2) == 1)
+	{
+		for (int i = 0; i < 4; i++)
+		{
+			if (target == COMM_VIDEO_OUT)
+				video_out_write_mode2(packet[i]);
+			else
+			{
+				LOGCOMM("%s: unit %02x register %02x = %06x (packed), not emulated\n", machine().describe_context(), target,
+						BIT(packet[i], 24, 6), BIT(packet[i], 0, 24));
+				m_io_packed[target - COMM_VIDEO_OUT][BIT(packet[i], 24, 6)] = BIT(packet[i], 0, 24);
+			}
+		}
+		return true;
+	}
+	u32 const reg = BIT(packet[0], 0, 16);
+	if (BIT(packet[0], 31))
+	{
+		io_write(target, reg, packet[1]);
+		return true;
+	}
+	u32 const value = io_read(from, target, reg);
 	if (from >= 4)
 		return true;
 	// the reply arrives 18 ticks after the request was sent: the request
 	// and the reply cross the bus, and the unit takes the rest (fitted to
 	// nuon-probe's time base test on an N501)
-	u32 const reply[4] = { 0, value, 0, 0 };
+	u32 const reply[4] = { reg << 16, value, 0, 0 };
 	return m_mpe[from]->comm_receive(target, reply, 0, m_mpe[from]->local_time() + m_mpe[from]->clocks_to_attotime(18));
 }
 
-// The video output unit's line and pixel counters run on the 54 MHz
-// video clock; a read gives their value at the moment the sender asked.
-u32 nuon_aries2_device::video_out_read(u8 from, u32 reg)
+u32 nuon_aries2_device::io_read(u8 from, u8 unit, u32 reg)
 {
-	u64 const ticks = (from < 4 ? m_mpe[from]->local_time() : machine().time()).as_ticks(clock() / 2);
-	switch (reg)
+	switch (unit)
 	{
-	case 0x84: // pixel counter within the line
-		return ticks % VIDEO_HLEN;
-	case 0x8c: // line counter
-		return (ticks / VIDEO_HLEN) % VIDEO_VLEN;
+	case COMM_VIDEO_OUT:
+		return video_out_read(from, reg);
+	case COMM_MISC_IO:
+		return misc_io_read(reg);
 	default:
-		LOGCOMM("%s: video output register %x read, not emulated\n", machine().describe_context(), reg);
-		return 0;
+		LOGCOMM("%s: unit %02x register %x read, not emulated\n", machine().describe_context(), unit, reg);
+		return m_io[unit - COMM_VIDEO_OUT][reg & (IO_REGS - 1)];
 	}
 }
 
-// The timers: on an N501 they did not count while nuon-probe ran, so they
-// read 0 until something starts them, which is not emulated yet.
+void nuon_aries2_device::io_write(u8 unit, u32 reg, u32 data)
+{
+	switch (unit)
+	{
+	case COMM_VIDEO_OUT:
+		video_out_write(reg, data);
+		return;
+	case COMM_MISC_IO:
+		misc_io_write(reg, data);
+		return;
+	}
+	LOGCOMM("%s: unit %02x register %x = %08x, not emulated\n", machine().describe_context(), unit, reg, data);
+	m_io[unit - COMM_VIDEO_OUT][reg & (IO_REGS - 1)] = data;
+}
+
+// The miscellaneous IO unit: register 0 divides the system clock by
+// 1 + n for the three timers (registers 1-3); timer n counts down from
+// its register's value at that rate, interrupting every MPE each time it
+// passes one, and reloads.  0 stops it.  Reading a timer gives its count.
 u32 nuon_aries2_device::misc_io_read(u32 reg)
 {
-	if (reg > 3)
-		LOGCOMM("%s: miscellaneous IO register %x read, not emulated\n", machine().describe_context(), reg);
-	return 0;
+	if (reg >= MISC_TIMER0 && reg <= MISC_TIMER2)
+		return system_timer_count(reg - MISC_TIMER0);
+	LOGCOMM("%s: miscellaneous IO register %x read, not emulated\n", machine().describe_context(), reg);
+	return misc(reg);
+}
+
+void nuon_aries2_device::misc_io_write(u32 reg, u32 data)
+{
+	misc(reg) = data;
+	switch (reg)
+	{
+	case MISC_TIMER_PRESCALE:
+		for (int n = 0; n < 3; n++)
+			start_system_timer(n);
+		break;
+	case MISC_TIMER0:
+	case MISC_TIMER1:
+	case MISC_TIMER2:
+		start_system_timer(reg - MISC_TIMER0);
+		break;
+	default:
+		LOGCOMM("%s: miscellaneous IO register %x = %08x, not emulated\n", machine().describe_context(), reg, data);
+		break;
+	}
+}
+
+attotime nuon_aries2_device::system_timer_period(int n)
+{
+	u32 const prescale = BIT(misc(MISC_TIMER_PRESCALE), 0, 8) + 1;
+	u32 const count = BIT(misc(MISC_TIMER0 + n), 0, 20);
+	return count ? clocks_to_attotime(u64(prescale) * (count + 1) * 2) : attotime::never;
+}
+
+void nuon_aries2_device::start_system_timer(int n)
+{
+	attotime const period = system_timer_period(n);
+	m_system_timer[n]->adjust(period, n, period);
+}
+
+u32 nuon_aries2_device::system_timer_count(int n)
+{
+	attotime const period = system_timer_period(n);
+	if (period.is_never())
+		return 0;
+	u32 const prescale = BIT(misc(MISC_TIMER_PRESCALE), 0, 8) + 1;
+	return m_system_timer[n]->remaining().as_ticks(clock() / 2) / prescale;
+}
+
+TIMER_CALLBACK_MEMBER(nuon_aries2_device::system_timer)
+{
+	static u32 const source[3] = { 1U << 29, 1U << 30, 1U << 16 };
+	for (auto &mpe : m_mpe)
+		mpe->raise_interrupt(source[param]);
 }
 
 // Main Bus SDRAM is at 40000000-7fffffff; everything from 80000000 up is
