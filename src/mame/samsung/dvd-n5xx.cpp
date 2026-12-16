@@ -254,8 +254,12 @@ Sally (NIC7)
   - TXD0, RXD0, SCLK0, SRQ0, RRQ0 to the TMP91C219F's serial channel 0. RRQ0 is its INT1; it drives SRQ0 on P71.
   - TXD, RXD, SCLK, SRQ, RRQ to the uPD780232 front controller (FIC1) on the jack board: its serial interface 1
     (P25-P27), with SRQ on P24/BUSY and RRQ on INTP1.
-  It also carries some of the disc interface's control lines (TOS, SEL_CDI, DTER, CA_REQ, CAS_DATA). Its registers
-  and protocol are not known yet.
+  It also carries some of the disc interface's control lines (TOS, SEL_CDI, DTER, CA_REQ, CAS_DATA). Its registers,
+  as the HAL and the MIC2 program use them, are described at sally_r below.
+
+  The host takes one-byte commands from the NUON, with 0 to 4 bytes of data: 00-0C, with 1 data byte for 04, 4
+  for 05 and 3 for 09-0C, and the requests 40 (status, 5 bytes back), 41 (pick a TOC entry), 42 (the TOC entry,
+  5 bytes back) and 43 (10 bytes back). The HAL asks for the status once a second.
 
 Host CPU (TMP91C219F) memory map
   Its external bus is 8 bits wide with 20 address lines, A0-A19. The MIC2 program sets up these chip selects:
@@ -271,7 +275,7 @@ Reset
   The front controller drives MRST (P35), which resets the TMP91C219F and Sally and goes to the NUON's reset logic.
 
 Not known yet
-  - Sally's registers and the protocol on its serial links.
+  - The front controller's side of Sally, and its messages.
   - The S5L1454's registers.
   - The NUON's instruction ROM (its boot loader) and MPE 0's 16KB data ROM are not dumped.
 
@@ -286,9 +290,10 @@ Emulation status of the other chips
                     controller sets it up over its 3-wire interface (CS1, CCLK, CDTI) and drives its mute and reset.
   PLL1700E (NIC13)  Not emulated. Makes the audio clocks from the 27MHz the NUON outputs on X_VCLK.
   MM1540A           Analogue video output driver; nothing to emulate.
-  TMP91C219F        TMP91C219, running the MIC2 program. Sally and SIC1 are logged stubs.
+  TMP91C219F        TMP91C219, running the MIC2 program. Sally passes its messages; SIC1 is a logged stub.
   uPD78F0233        The schematic calls it a uPD780232. Stood in for by the uPD78053; its internal flash is not dumped.
-  KS999F, S5L1462A, S5L1454A  Not emulated.
+  KS999F (NIC7)     Partly: the host link, and messages to the front controller complete. See sally_r.
+  S5L1462A, S5L1454A  Not emulated.
 
 *************************************************************************/
 
@@ -342,8 +347,16 @@ private:
 
 	uint8_t sic1_r(offs_t offset);
 	void sic1_w(offs_t offset, uint8_t data);
+
+	// NIC7 "Sally"
 	uint32_t sally_r(offs_t offset, uint32_t mem_mask);
 	void sally_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	void sally_send();
+	uint8_t sally_host_r();
+	void sally_host_w(uint8_t data);
+	void sally_host_port7_w(uint8_t data);
+	TIMER_CALLBACK_MEMBER(sally_panel_done);
+	emu_timer *m_sally_panel_timer = nullptr;
 
 	void main_map(address_map &map) ATTR_COLD;
 	void nuon_main_map(address_map &map) ATTR_COLD;
@@ -352,12 +365,30 @@ private:
 	virtual void machine_start() override ATTR_COLD;
 
 	uint8_t m_sic1_index = 0;
+
+	uint8_t m_sally_out[14]{};  // the bytes the NUON writes
+	uint8_t m_sally_in[14]{};   // the bytes it reads back
+	uint8_t m_sally_status = 0;
+	uint8_t m_sally_send = 0;   // the message to the host, and how much has gone
+	uint8_t m_sally_sent = 0;
+	uint8_t m_sally_answer = 5; // the answer expected from it, and how much has come
+	uint8_t m_sally_answered = 0;
+	uint8_t m_host_port7 = 0;
 };
 
 void n5xx_state::machine_start()
 {
 	m_quickload_timer = timer_alloc(FUNC(n5xx_state::quickload_start), this);
+	m_sally_panel_timer = timer_alloc(FUNC(n5xx_state::sally_panel_done), this);
 	save_item(NAME(m_sic1_index));
+	save_item(NAME(m_sally_out));
+	save_item(NAME(m_sally_in));
+	save_item(NAME(m_sally_status));
+	save_item(NAME(m_sally_send));
+	save_item(NAME(m_sally_sent));
+	save_item(NAME(m_sally_answer));
+	save_item(NAME(m_sally_answered));
+	save_item(NAME(m_host_port7));
 }
 
 uint32_t n5xx_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
@@ -442,17 +473,114 @@ void n5xx_state::sic1_w(offs_t offset, uint8_t data)
 		m_sic1_index = data;
 }
 
-// TODO: Sally's registers are not known; this only logs what the NUON does with them
+// Sally, as far as the HAL and the MIC2 program show it (none of this is
+// documented).  The NUON reaches it with single longs on the Other Bus, a
+// register every 4 bytes with the data in bits 16-23:
+//   0-4    the bytes of a message: sent from register 4 down, received in 0 up
+//   5      bits 0-2: the length of a message to the host; bit 3: a message to
+//          the front controller instead
+//   6      the front controller's command byte
+//   7      bit 0: the host's answer to this message will be 10 bytes, not 5
+//   8      control: bit 4 resets the links, bits 0-3 clear status bits; status:
+//          bit 0 an answer from the host has arrived, bits 1 and 2 a message
+//          has gone (the HAL takes either), bit 3 the front controller has sent
+//          a message (its command and length in 6 and 5)
+//   9-13   bytes 5 to 9 of an answer
+// A message goes when register 4 is written.  To the host, Sally pulses RRQ0
+// and the TMP91C219 clocks the bytes in itself; the host raises SRQ0 when it
+// has an answer, Sally pulses RRQ0 again, and the host clocks the answer out.
+// TODO: messages to the front controller only go; its program is not dumped
 uint32_t n5xx_state::sally_r(offs_t offset, uint32_t mem_mask)
 {
-	if (!machine().side_effects_disabled())
-		LOG("%s: Sally register %02x%s read (%08x)\n", machine().describe_context(), BIT(offset, 0, 5), BIT(offset, 21) ? " (A23)" : "", mem_mask);
-	return 0;
+	unsigned const reg = BIT(offset, 0, 5);
+	uint8_t data = 0;
+	if (reg == 8)
+		data = m_sally_status;
+	else if (reg < std::size(m_sally_in))
+		data = m_sally_in[reg];
+	if (!machine().side_effects_disabled() && reg != 8)
+		LOG("%s: Sally register %02x%s read %02x\n", machine().describe_context(), reg, BIT(offset, 21) ? " (A23)" : "", data);
+	return u32(data) << 16;
 }
 
 void n5xx_state::sally_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
-	LOG("%s: Sally register %02x%s = %08x (%08x)\n", machine().describe_context(), BIT(offset, 0, 5), BIT(offset, 21) ? " (A23)" : "", data, mem_mask);
+	unsigned const reg = BIT(offset, 0, 5);
+	uint8_t const value = BIT(data, 16, 8);
+	LOG("%s: Sally register %02x%s = %02x\n", machine().describe_context(), reg, BIT(offset, 21) ? " (A23)" : "", value);
+	if (reg == 8)
+	{
+		if (BIT(value, 4))
+		{
+			m_sally_send = m_sally_sent = 0;
+			m_sally_answer = m_sally_answered = 0;
+			m_sally_status = 0;
+			m_sally_panel_timer->adjust(attotime::never);
+		}
+		m_sally_status &= ~(value & 0x0f);
+	}
+	else if (reg < std::size(m_sally_out))
+	{
+		m_sally_out[reg] = value;
+		if (reg == 4)
+			sally_send();
+	}
+}
+
+void n5xx_state::sally_send()
+{
+	if (BIT(m_sally_out[5], 3))
+	{
+		m_sally_panel_timer->adjust(attotime::from_usec(100));
+	}
+	else
+	{
+		m_sally_send = std::min<uint8_t>(BIT(m_sally_out[5], 0, 3), 5);
+		m_sally_sent = 0;
+		m_sally_answer = BIT(m_sally_out[7], 0) ? 10 : 5;
+		m_maincpu->pulse_input_line(TLCS900_INT1, attotime::from_usec(1)); // RRQ0
+	}
+}
+
+TIMER_CALLBACK_MEMBER(n5xx_state::sally_panel_done)
+{
+	m_sally_status |= 0x04;
+}
+
+// the host's SRQ0: it has an answer to send
+void n5xx_state::sally_host_port7_w(uint8_t data)
+{
+	if (BIT(data, 1) && !BIT(m_host_port7, 1))
+	{
+		m_sally_answered = 0;
+		m_maincpu->pulse_input_line(TLCS900_INT1, attotime::from_usec(1)); // RRQ0
+	}
+	m_host_port7 = data;
+}
+
+// the host clocks a byte of a message in
+uint8_t n5xx_state::sally_host_r()
+{
+	if (m_sally_sent >= m_sally_send)
+		return 0xff;
+	uint8_t const data = m_sally_out[4 - m_sally_sent];
+	if (++m_sally_sent == m_sally_send)
+		m_sally_status |= 0x02;
+	return data;
+}
+
+// the host clocks a byte of an answer out
+void n5xx_state::sally_host_w(uint8_t data)
+{
+	if (m_sally_answered >= m_sally_answer)
+		return;
+	unsigned const n = m_sally_answered;
+	m_sally_in[(n < 5) ? n : (n + 4)] = data;
+	if (++m_sally_answered == m_sally_answer)
+	{
+		LOG("Sally: answer %02x %02x %02x %02x %02x\n", m_sally_in[0], m_sally_in[1], m_sally_in[2], m_sally_in[3], m_sally_in[4]);
+		m_sally_status |= 0x01;
+	}
 }
 
 void n5xx_state::main_map(address_map &map)
@@ -493,6 +621,9 @@ void n5xx_state::n501(machine_config &config)
 	TMP91C219(config, m_maincpu, 20_MHz_XTAL);
 	m_maincpu->set_am8_16(1); // 8-bit bus to the MIC2 flash
 	m_maincpu->set_addrmap(AS_PROGRAM, &n5xx_state::main_map);
+	m_maincpu->tx_byte().set(FUNC(n5xx_state::sally_host_w)); // TXD0 to Sally
+	m_maincpu->rx_clocked().set(FUNC(n5xx_state::sally_host_r)); // RXD0 from Sally
+	m_maincpu->port7_write().set(FUNC(n5xx_state::sally_host_port7_w)); // P71 is SRQ0, Sally's RRQ0 is INT1 on P70
 
 	// video hardware
 	screen_device &screen(SCREEN(config, "screen")); // TODO: timing should come from the NUON's video output unit
