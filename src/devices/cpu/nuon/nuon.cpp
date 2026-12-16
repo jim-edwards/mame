@@ -160,6 +160,7 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_dma_head));
 	save_item(NAME(m_dma_due));
 	save_item(NAME(m_dc_store_pending));
+	save_item(NAME(m_dc_store_due));
 	save_item(NAME(m_dc_store_addr));
 	save_item(NAME(m_dc_store_data));
 	save_item(NAME(m_dc_store_bytes));
@@ -194,6 +195,7 @@ void nuon_mpe_device::reset_mpe()
 	m_dma_active[0] = m_dma_active[1] = 0;
 	m_dma_head[0] = m_dma_head[1] = 0;
 	m_dc_store_pending = false;
+	m_dc_store_due = 0;
 	m_stall = 0;
 	m_dc_store_addr = m_dc_store_data = 0;
 	m_dc_store_bytes = 0;
@@ -202,7 +204,12 @@ void nuon_mpe_device::reset_mpe()
 	// stay halted; configa says which
 	bool const boots = m_irom_size != 0;
 	m_config[0] = 0x03030000 | (m_number << 8) | (boots ? 1 : 0);
-	m_config[1] = m_config[2] = m_config[3] = 0;
+	m_config[1] = m_config[2] = 0;
+	// the boot loader jumps to the flash at f0000000 without setting up the
+	// instruction cache, and the flash's code goes on in instruction RAM
+	// through 2030005b: the first miss must have filled 128 bytes there,
+	// so the cache comes out of reset with 128-byte blocks
+	m_config[3] = 3;
 	m_pc = boots ? 0x20200000 : 0x20300000;
 	m_go = boots;
 }
@@ -342,8 +349,14 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 		break;
 	case CTL_RC0:
 	case CTL_RC1:
+	{
+		// c0z and c1z say whether the counter is zero, however it was set
+		// (the BIOS's inflate loads rc0 and tests c0ne without a dec)
+		u32 const flag = slot == CTL_RC0 ? CC_C0Z : CC_C1Z;
 		m_ctl[slot] = data & 0xffff;
+		m_ctl[CTL_CC] = m_ctl[slot] ? (m_ctl[CTL_CC] & ~flag) : (m_ctl[CTL_CC] | flag);
 		break;
+	}
 	default:
 		if (slot >= CTL_R0 && slot < CTL_R0 + 32)
 			m_r[slot - CTL_R0] = data;
@@ -610,10 +623,11 @@ void nuon_mpe_device::step()
 		return;
 
 	offs_t const pc = m_pc;
-	if ((pc < 0x20200000 || pc >= 0x20400000) && !((pc < 0x20000000 || pc >= 0x20800000) && icache_present()))
+	if ((pc < 0x20200000 || pc >= 0x20400000) && !icache_present())
 	{
-		// code outside local memory runs through the instruction cache
-		logerror("fetch from %08x needs the instruction cache, which is not emulated; MPE %d stopped\n", pc, m_number);
+		// code outside the instruction ROM and RAM runs through the
+		// instruction cache
+		logerror("fetch from %08x on an MPE without an instruction cache; MPE %d stopped\n", pc, m_number);
 		m_go = false;
 		commit_writes(true);
 		return;
@@ -644,6 +658,8 @@ void nuon_mpe_device::step()
 		comm_transmit();
 	comm_rx_visible();
 	dma_check();
+	if (m_dc_store_pending && total_cycles() >= m_dc_store_due)
+		dcache_finish_store();
 
 	m_serial++;
 	bool const in_delay_slot = m_branch_slots != 0;

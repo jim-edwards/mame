@@ -288,6 +288,7 @@ private:
 	bus_write_delegate m_bus_write;
 	u32 m_stall;          // ticks the current instruction waits, on top of its own
 	bool m_dc_store_pending;
+	u64 m_dc_store_due;    // the cycle by which the line is in, if nothing touches the cache first
 	u32 m_dc_store_addr, m_dc_store_data;
 	u8 m_dc_store_bytes;
 	u32 m_comm_tx[4], m_comm_rx[4];
