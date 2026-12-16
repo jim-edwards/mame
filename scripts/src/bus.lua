@@ -4531,6 +4531,21 @@ end
 
 ---------------------------------------------------
 --
+--@src/devices/bus/nuon_ctrl/ctrl.h,BUSES["NUON_CTRL"] = true
+---------------------------------------------------
+
+if BUSES["NUON_CTRL"] then
+	files {
+		MAME_DIR .. "src/devices/bus/nuon_ctrl/ctrl.cpp",
+		MAME_DIR .. "src/devices/bus/nuon_ctrl/ctrl.h",
+		MAME_DIR .. "src/devices/bus/nuon_ctrl/gamepad.cpp",
+		MAME_DIR .. "src/devices/bus/nuon_ctrl/gamepad.h",
+	}
+end
+
+
+---------------------------------------------------
+--
 --@src/devices/bus/odyssey2/slot.h,BUSES["O2"] = true
 ---------------------------------------------------
 
