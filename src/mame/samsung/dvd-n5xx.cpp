@@ -279,8 +279,9 @@ Reset
 
 Not known yet
   - The front controller's side of Sally, and its messages.
-  - Most of the S5L1454's registers: the servo commands are partly mapped, the byte registers (the disc data
-    path) not at all. See sic1_r.
+  - What most of the S5L1454's servo commands do. Its data processor's registers follow Samsung's datasheet; see
+    sic1_data_r.
+  - The NUON's coded data interface, which takes the sectors the S5L1454 sends.
   - The NUON's instruction ROM (its boot loader) and MPE 0's 16KB data ROM are not dumped.
 
 
@@ -298,7 +299,8 @@ Emulation status of the other chips
   uPD78F0233        The schematic calls it a uPD780232. Stood in for by the uPD78053; its internal flash is not dumped.
   KS999F (NIC7)     Partly: the host link, and messages to the front controller complete. See sally_r.
   S5L1454A (SIC1)   Partly: a model of what its servo reports back, enough for the MIC2 program's start-up
-                    and calibration, with the tray, the sled and the RF amplifier's trims. No disc yet.
+                    and calibration, with the tray, the sled and the RF amplifier's trims; and of its data
+                    processor's buffer, filled from a DVD image (CHD). Sectors it sends go nowhere yet.
   S5L1462A (RIC1)   Only its serial registers are kept, for the model above.
 
 *************************************************************************/
@@ -310,12 +312,15 @@ Emulation status of the other chips
 #include "cpu/nuon/aries.h"
 #include "cpu/tlcs900/tmp91c219.h"
 #include "cpu/upd78k/upd78k0.h"
+#include "imagedev/cdromimg.h"
 #include "imagedev/snapquik.h"
 #include "machine/i2cmem.h"
 
 #include "screen.h"
 #include "softlist_dev.h"
 #include "speaker.h"
+
+#include "multibyte.h"
 
 #define VERBOSE (0)
 #include "logmacro.h"
@@ -330,7 +335,8 @@ public:
 		driver_device(mconfig, type, tag),
 		m_maincpu(*this, "maincpu"),
 		m_nuon(*this, "nuon"),
-		m_ctrl(*this, "ctrl%u", 1U)
+		m_ctrl(*this, "ctrl%u", 1U),
+		m_disc(*this, "disc")
 	{ }
 
 	void n501(machine_config &config);
@@ -339,6 +345,7 @@ private:
 	required_device<tmp91c219_device> m_maincpu;
 	required_device<nuon_aries2_device> m_nuon;
 	required_device_array<nuon_control_port_device, 2> m_ctrl;
+	required_device<cdrom_image_device> m_disc;
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
@@ -356,9 +363,22 @@ private:
 	void sic1_servo_command(uint8_t command, uint16_t data);
 	uint16_t sic1_servo_read(uint16_t address);
 	uint8_t sic1_data_r(uint8_t reg);
+	void sic1_data_w(uint8_t reg, uint8_t data);
 	void track_jump(int tracks);
 	TIMER_CALLBACK_MEMBER(sector_tick);
 	emu_timer *m_sector_timer = nullptr;
+
+	// the S5L1454's data processor and its buffer
+	void dsp_reset();
+	void update_dsp_irq();
+	uint16_t unit_r(uint8_t reg) const { return (m_sic1_reg[reg] & 0x03) << 8 | m_sic1_reg[reg + 1]; }
+	void unit_w(uint8_t reg, uint16_t unit) { m_sic1_reg[reg] = unit >> 8; m_sic1_reg[reg + 1] = unit & 0xff; }
+	void id_w(uint8_t reg, uint32_t id) { put_u32be(&m_sic1_reg[reg], id); }
+	uint32_t sector_id(uint32_t psn) const;
+	void read_sector(uint32_t psn, uint8_t *data);
+	void buffer_sector();
+	TIMER_CALLBACK_MEMBER(transfer_tick);
+	emu_timer *m_transfer_timer = nullptr;
 
 	// the deck: tray and sled
 	uint8_t host_port1_r();
@@ -402,6 +422,23 @@ private:
 	uint8_t m_dsp_irq[2]{};  // 4a, 4b
 	uint32_t m_psn = 0x2d000; // the sector under the pickup
 
+	// A sector unit number is a bank (bits 8-9), an ECC block (bits 4-7, 0-12)
+	// and a sector in it (bits 0-3).  The player has one bank, 4Mbit of DRAM,
+	// so a unit number is also the sector's place in the buffer.
+	static constexpr uint32_t DRAM_SIZE = 0x80000;
+	static constexpr uint16_t UNIT_NONE = 0x3ff;
+	static constexpr attotime TRANSFER_PERIOD = attotime::from_usec(500); // 2064 bytes, one each 240ns
+	static uint16_t next_unit(uint16_t unit) { return (unit & 0x0f) != 0x0f ? unit + 1 : ((unit & 0xf0) == 0xc0 ? 0 : (unit & 0xf0) + 0x10); }
+	static bool unit_valid(uint16_t unit) { return unit < 0xd0; }
+	std::unique_ptr<uint8_t[]> m_dram;
+	uint32_t m_dram_waddr = 0; // the host's write (20-23) and read (70-73) pointers
+	uint32_t m_dram_raddr = 0;
+	uint16_t m_unit_w = UNIT_NONE; // where the next sector off the disc goes
+	bool m_buffering = false;
+	uint16_t m_unit_t = 0x1ff;  // the next sector to go to the NUON
+	uint16_t m_waiting = 0;     // sectors descrambled and not yet sent
+	uint16_t m_to_send = 0;     // sectors left to send (3a/3b)
+
 	static constexpr int TRAY_TRAVEL = 100; // ticks of 10ms
 	static constexpr int SLED_TRAVEL = 300;
 	// FG periods in the middle of the windows the program wants at the inner
@@ -442,6 +479,17 @@ void n5xx_state::machine_start()
 	save_item(NAME(m_sic1_reg));
 	save_item(NAME(m_dsp_irq));
 	save_item(NAME(m_psn));
+	m_dram = std::make_unique<uint8_t[]>(DRAM_SIZE);
+	save_pointer(NAME(m_dram), DRAM_SIZE);
+	save_item(NAME(m_dram_waddr));
+	save_item(NAME(m_dram_raddr));
+	save_item(NAME(m_unit_w));
+	save_item(NAME(m_buffering));
+	save_item(NAME(m_unit_t));
+	save_item(NAME(m_waiting));
+	save_item(NAME(m_to_send));
+	m_transfer_timer = timer_alloc(FUNC(n5xx_state::transfer_tick), this);
+	dsp_reset();
 	m_fg_timer->adjust(fg_period() / 2, 0);
 	save_item(NAME(m_tray));
 	save_item(NAME(m_tray_motor));
@@ -540,7 +588,6 @@ TIMER_CALLBACK_MEMBER(n5xx_state::quickload_start)
 // servo commands 00-5f, whose 16-bit data is the long's top half (20-5f are
 // filter coefficients).  Command 1e sets an address in the servo's memory, 1f
 // writes there, and d9 reads it back (high byte first).
-// TODO: the byte registers are not known; this only logs what the host does with them
 uint8_t n5xx_state::sic1_r(offs_t offset)
 {
 	if (!BIT(offset, 0))
@@ -581,39 +628,241 @@ void n5xx_state::sic1_w(offs_t offset, uint8_t data)
 	else
 	{
 		LOG("%s: SIC1 register %02x = %02x\n", machine().describe_context(), m_sic1_index, data);
-		m_sic1_reg[m_sic1_index] = data;
+		sic1_data_w(m_sic1_index, data);
 	}
 }
 
-// The data processor's byte registers, as far as the MIC2 program reads them.
-// On each sector it pulls DSPIRQ (INT0) low; the program reads 4a and 4b to
-// see why.  For a DVD, 4a bit 7 means a sector ID has been read: 4c is its
-// status (bit 7 an error), 60 bit 0 the layer and 61-63 the sector number.
+// The data processor's byte registers (00-9f).  It pulls DSPIRQ (INT0) low
+// while any of the interrupt status bits in 4a and 4b is set and enabled in 0a
+// and 0b; reading 4a or 4b clears it.  For a DVD:
+//   4a bit 7  a sector ID has been read: 4c is its status (bit 7 an error),
+//             60-63 the ID (60 bit 0 the layer, 61-63 the sector number)
+//      bit 6  the sector just descrambled is a DSI (navigation) pack: 86/87
+//             is its unit, 9c-9f its ID
+//      bit 3  an ECC block is corrected: 82/83 is its first unit, 94-97 its ID
+//   4b bit 6  a block copy (12 bit 0) is done
+// Sectors go to the DRAM from the unit in 30/31 while 12 bit 7 is set, each
+// block is corrected (12 bit 5) and descrambled once its 16 sectors are in,
+// and 80/81, 82/83 and 88/89 say how far each step has got (3ff for none).
+// The host reads and writes the DRAM through 70-73 and 20-23: three address
+// bytes, then the data, which steps the address on.  Data sector unit n is at
+// n * 0x800, and its ID, IEC, CPR_MAI and EDC (16 bytes) at 7e000 + n * 0x20.
 uint8_t n5xx_state::sic1_data_r(uint8_t reg)
 {
 	switch (reg)
 	{
 	case 0x4a:
-	{
-		uint8_t const data = m_dsp_irq[0];
-		if (!machine().side_effects_disabled())
-			m_dsp_irq[0] = 0;
-		return data;
-	}
 	case 0x4b:
 	{
-		uint8_t const data = m_dsp_irq[1];
-		if (!machine().side_effects_disabled())
-			m_dsp_irq[1] = 0;
+		uint8_t const data = m_dsp_irq[reg - 0x4a];
+		if (!machine().side_effects_disabled() && BIT(m_sic1_reg[0x0c], 0))
+		{
+			m_dsp_irq[reg - 0x4a] = 0;
+			update_dsp_irq();
+		}
 		return data;
 	}
 	case 0x4c: return 0x00;
-	case 0x60: return BIT(m_psn, 24);
-	case 0x61: return BIT(m_psn, 16, 8);
-	case 0x62: return BIT(m_psn, 8, 8);
-	case 0x63: return BIT(m_psn, 0, 8);
+	case 0x60: case 0x61: case 0x62: case 0x63:
+		return BIT(sector_id(m_psn), 8 * (0x63 - reg), 8);
+	case 0x70: return BIT(m_dram_raddr, 16, 5);
+	case 0x71: return BIT(m_dram_raddr, 8, 8);
+	case 0x72: return BIT(m_dram_raddr, 0, 8);
+	case 0x73:
+	{
+		uint8_t const data = m_dram[m_dram_raddr & (DRAM_SIZE - 1)];
+		if (!machine().side_effects_disabled())
+			m_dram_raddr = (m_dram_raddr + 1) & 0x1fffff;
+		return data;
+	}
+	case 0x8a: return m_waiting >> 8;
+	case 0x8b: return m_waiting & 0xff;
+	case 0x20: return BIT(m_dram_waddr, 16, 5);
+	case 0x21: return BIT(m_dram_waddr, 8, 8);
+	case 0x22: return BIT(m_dram_waddr, 0, 8);
 	}
 	return m_sic1_reg[reg];
+}
+
+void n5xx_state::sic1_data_w(uint8_t reg, uint8_t data)
+{
+	m_sic1_reg[reg] = data;
+	switch (reg)
+	{
+	case 0x0a:
+	case 0x0b:
+		update_dsp_irq();
+		break;
+
+	case 0x0d:
+		// bit 7 low resets the decoder
+		if (!BIT(data, 7))
+		{
+			dsp_reset();
+			m_sic1_reg[0x0d] |= 0x80;
+		}
+		break;
+
+	case 0x11:
+		// bit 6 cancels a transfer
+		if (BIT(data, 6))
+			m_transfer_timer->adjust(attotime::never);
+		break;
+
+	case 0x12:
+		if (!BIT(data, 7))
+			m_buffering = false;
+		// bit 6 starts a transfer, which goes on after it is cleared
+		if (BIT(data, 6) && m_transfer_timer->expire().is_never())
+		{
+			m_unit_t = unit_r(0x34);
+			m_to_send = get_u16be(&m_sic1_reg[0x3a]);
+			m_transfer_timer->adjust(TRANSFER_PERIOD, 0, TRANSFER_PERIOD);
+		}
+		if (BIT(data, 0))
+		{
+			// copy a sector from the unit in 3d/3e to the one in 40/41
+			uint16_t const from = unit_r(0x3d), to = unit_r(0x40);
+			if (unit_valid(from) && unit_valid(to))
+				std::copy_n(&m_dram[from * 0x800], 0x800, &m_dram[to * 0x800]);
+			m_sic1_reg[0x12] &= ~0x01;
+			m_dsp_irq[1] |= 0x40;
+			update_dsp_irq();
+		}
+		break;
+
+	case 0x20: m_dram_waddr = (m_dram_waddr & 0x0ffff) | (data & 0x1f) << 16; break;
+	case 0x21: m_dram_waddr = (m_dram_waddr & 0x1f00ff) | data << 8; break;
+	case 0x22: m_dram_waddr = (m_dram_waddr & 0x1fff00) | data; break;
+	case 0x23:
+		m_dram[m_dram_waddr & (DRAM_SIZE - 1)] = data;
+		m_dram_waddr = (m_dram_waddr + 1) & 0x1fffff;
+		break;
+
+	// setting where a step starts resets how far it has got
+	case 0x30:
+	case 0x31:
+		m_unit_w = unit_r(0x30);
+		m_buffering = false;
+		unit_w(0x80, UNIT_NONE);
+		break;
+
+	case 0x32:
+	case 0x33:
+		unit_w(0x82, UNIT_NONE);
+		break;
+
+	case 0x42:
+	case 0x43:
+		unit_w(0x88, UNIT_NONE);
+		m_waiting = 0;
+		break;
+
+	case 0x70: m_dram_raddr = (m_dram_raddr & 0x0ffff) | (data & 0x1f) << 16; break;
+	case 0x71: m_dram_raddr = (m_dram_raddr & 0x1f00ff) | data << 8; break;
+	case 0x72: m_dram_raddr = (m_dram_raddr & 0x1fff00) | data; break;
+	}
+}
+
+void n5xx_state::dsp_reset()
+{
+	m_dsp_irq[0] = m_dsp_irq[1] = 0;
+	m_buffering = false;
+	m_unit_w = UNIT_NONE;
+	m_unit_t = 0x1ff;
+	m_waiting = 0;
+	m_transfer_timer->adjust(attotime::never);
+	unit_w(0x80, UNIT_NONE);
+	unit_w(0x82, UNIT_NONE);
+	unit_w(0x84, 0x1ff);
+	unit_w(0x86, 0);
+	unit_w(0x88, UNIT_NONE);
+	m_sic1_reg[0x0c] |= 0x01;
+	update_dsp_irq();
+}
+
+void n5xx_state::update_dsp_irq()
+{
+	bool const irq = (m_dsp_irq[0] & m_sic1_reg[0x0a]) || (m_dsp_irq[1] & m_sic1_reg[0x0b]);
+	m_maincpu->set_input_line(TLCS900_INT0, irq ? CLEAR_LINE : ASSERT_LINE);
+}
+
+// A sector's ID: bits 2-3 of the top byte say which zone it is in (lead-in,
+// data or lead-out), bit 0 the layer
+uint32_t n5xx_state::sector_id(uint32_t psn) const
+{
+	uint32_t const end = 0x30000 + m_disc->get_dvd_sector_count();
+	uint32_t const zone = (psn < 0x30000) ? 1 : (psn < end) ? 0 : 2;
+	return zone << 26 | (psn & 0xffffff);
+}
+
+// A disc image holds the data zone, from sector 30000.  The lead-in's control
+// data zone (2f200-2fdff) repeats a 16 sector block, whose first sector, the
+// physical format information, says how big the disc is: this makes up a
+// single-layer DVD-ROM's.
+void n5xx_state::read_sector(uint32_t psn, uint8_t *data)
+{
+	std::fill_n(data, 0x800, 0);
+	uint32_t const sectors = m_disc->get_dvd_sector_count();
+	if (psn >= 0x30000 && psn - 0x30000 < sectors)
+		m_disc->read_data(psn - 0x30000, data, 0);
+	else if (psn >= 0x2f200 && psn < 0x2fe00 && (psn & 0x0f) == 0 && sectors)
+	{
+		data[0] = 0x01; // DVD-ROM, version 1
+		data[1] = 0x02; // 120mm, up to 10.08Mbps
+		data[2] = 0x01; // one layer, embossed
+		data[3] = 0x00; // 0.267um a bit, 0.74um a track
+		put_u32be(&data[4], 0x30000); // the data zone
+		put_u32be(&data[8], 0x30000 + sectors - 1);
+	}
+}
+
+// The sector under the pickup goes to the buffer: writing starts at the
+// sector whose place in its ECC block matches the unit's in its block
+void n5xx_state::buffer_sector()
+{
+	if (!unit_valid(m_unit_w))
+		return;
+	if (!m_buffering)
+	{
+		if ((m_psn & 0x0f) != (m_unit_w & 0x0f))
+			return;
+		m_buffering = true;
+	}
+
+	uint16_t const unit = m_unit_w;
+	uint32_t const id = sector_id(m_psn);
+	read_sector(m_psn, &m_dram[unit * 0x800]);
+	uint8_t *const header = &m_dram[0x7e000 + unit * 0x20];
+	std::fill_n(header, 0x20, 0);
+	put_u32be(&header[0], id);
+	unit_w(0x80, unit);
+	m_unit_w = next_unit(unit);
+
+	// a whole block is in: correct it and descramble its sectors
+	if ((unit & 0x0f) == 0x0f && BIT(m_sic1_reg[0x12], 5))
+	{
+		uint16_t const first = unit & ~0x0f;
+		unit_w(0x82, first);
+		id_w(0x94, id - 0x0f);
+		m_dsp_irq[0] |= 0x08;
+		for (int i = 0; i < 16; i++)
+		{
+			uint16_t const u = first + i;
+			uint8_t const *const d = &m_dram[u * 0x800];
+			unit_w(0x88, u);
+			if (m_waiting < 0xd0)
+				m_waiting++;
+			// a navigation pack: a system header, then the PCI packet (private
+			// stream 2, sub-stream 00)
+			if (get_u32be(&d[0x0e]) == 0x000001bb && get_u32be(&d[0x26]) == 0x000001bf && d[0x2c] == 0x00)
+			{
+				unit_w(0x86, u);
+				id_w(0x9c, id - 0x0f + i);
+				m_dsp_irq[0] |= 0x40;
+			}
+		}
+	}
 }
 
 // A DVD's track spirals out from radius 24mm, where the data zone starts at
@@ -630,15 +879,42 @@ void n5xx_state::track_jump(int tracks)
 
 // While the disc turns under a focused, tracking pickup, a sector passes
 // every 1/676s (a DVD at 1x)
+// Setting 12 bit 6 sends descrambled sectors to the NUON from the unit in
+// 34/35, as many as 3a/3b says (ffff for no end), each with its ID in 64-67
+// and its unit in 84/85.  4a bit 5 marks the start of each, bit 4 the end of
+// the last, and bit 2 says the buffer has run dry.
+// TODO: the data goes nowhere yet: it should reach the NUON's coded data interface
+TIMER_CALLBACK_MEMBER(n5xx_state::transfer_tick)
+{
+	if (!m_waiting || !unit_valid(m_unit_t))
+	{
+		m_dsp_irq[0] |= 0x04;
+		update_dsp_irq();
+		return;
+	}
+
+	std::copy_n(&m_dram[0x7e000 + m_unit_t * 0x20], 4, &m_sic1_reg[0x64]);
+	unit_w(0x84, m_unit_t);
+	m_unit_t = next_unit(m_unit_t);
+	m_waiting--;
+	m_dsp_irq[0] |= 0x20;
+	if (m_to_send != 0xffff && !--m_to_send)
+	{
+		m_dsp_irq[0] |= 0x10;
+		m_transfer_timer->adjust(attotime::never);
+	}
+	update_dsp_irq();
+}
+
 TIMER_CALLBACK_MEMBER(n5xx_state::sector_tick)
 {
-	m_maincpu->set_input_line(TLCS900_INT0, ASSERT_LINE);
 	if (spindle_on() && focus_locked())
 	{
 		m_psn++;
+		if (BIT(m_sic1_reg[0x12], 7))
+			buffer_sector();
 		m_dsp_irq[0] |= 0x80;
-		m_maincpu->set_input_line(TLCS900_INT0, CLEAR_LINE);
-		m_maincpu->set_input_line(TLCS900_INT0, ASSERT_LINE);
+		update_dsp_irq();
 	}
 }
 
@@ -727,6 +1003,7 @@ void n5xx_state::host_portz_w(uint8_t data)
 	{
 		std::fill_n(m_sic1_command, std::size(m_sic1_command), 0);
 		std::fill_n(m_sic1_ram.get(), 0x10000, 0);
+		dsp_reset();
 	}
 }
 
@@ -766,10 +1043,10 @@ void n5xx_state::rf_write(uint8_t reg, uint8_t data)
 // through focus on the disc, and the level rises while it does.  The MIC2
 // program samples it about every 31us, and takes a peak more than 0x8f above
 // the resting level for 10 to 100 samples, and never above 0x2bc, for a DVD;
-// a longer or higher one is a CD.
+// a longer or higher one is a CD.  With no disc it stays put.
 uint16_t n5xx_state::rfo_r()
 {
-	if (!m_focus_sweep.is_never())
+	if (!m_focus_sweep.is_never() && m_disc->exists())
 	{
 		attotime const since = machine().time() - m_focus_sweep;
 		if (since >= attotime::from_usec(5000) && since < attotime::from_usec(6500))
@@ -1018,6 +1295,7 @@ void n5xx_state::n501(machine_config &config)
 	// S5L1462A01-Q0
 
 	// S5L1454A01-Q0
+	DVDROM(config, m_disc).set_interface("nuon_disc");
 
 	// sound hardware
 	SPEAKER(config, "speaker", 2).front();
