@@ -38,8 +38,9 @@ constexpr u32 abs_base(u32 sel)
 
 u16 nuon_mpe_device::fetch16(offs_t pc)
 {
-	// code outside local memory comes through the instruction cache
-	if (pc < 0x20000000 || pc >= 0x20800000)
+	// code outside the instruction ROM and RAM comes through the
+	// instruction cache, on an MPE that has one
+	if ((pc < 0x20200000 || pc >= 0x20400000) && icache_present())
 		return m_program.read_word(icache_locate(pc));
 	return m_program.read_word(pc);
 }
@@ -402,7 +403,7 @@ void nuon_mpe_device::decode_packet32(u16 w1, u16 w2, bool prefixed, u32 prefix,
 		u32 const imm_b = prefixed ? (prefix << 5) | b : b;
 		u32 const imm_c = prefixed ? (prefix << 5) | c : c;
 		bool const prefix_ok = (form == 1 && code != 0x7 && code != 0x8) || (form == 4 && (code == 0x1 || code == 0xd || code == 0x2 || code == 0xe))
-				|| (form == 3 && (code >= 0x3 && code <= 0x6));
+				|| ((form == 2 || form == 3) && (code >= 0x3 && code <= 0x6));
 		if (prefixed && !prefix_ok)
 		{
 			insn.unknown = true;
@@ -476,7 +477,7 @@ void nuon_mpe_device::decode_packet32(u16 w1, u16 w2, bool prefixed, u32 prefix,
 			{
 			case 0: break;                                                                      // Si,Sj,Sk
 			case 1: op.mode = ALUF_A_IMM; op.imm = prefixed ? imm_a : util::sext(a, 5); break;   // #n,Sj,Sk
-			case 2: op.mode = ALUF_A_IMM | ALUF_SH_IMM | ALUF_ROT; op.imm = util::sext(a, 5); op.imm2 = util::sext(c, 5); op.c = b; break; // #n,<>#m,Sk
+			case 2: op.mode = ALUF_A_IMM | ALUF_SH_IMM | ALUF_ROT; op.imm = prefixed ? imm_a : util::sext(a, 5); op.imm2 = util::sext(c, 5); op.c = b; break; // #n,<>#m,Sk
 			case 3: op.mode = ALUF_A_IMM | ALUF_SH_REG; op.imm = prefixed ? imm_c : util::sext(c, 5); op.d = b; op.b = a; op.c = a; break; // #n,>>Sj,Sk
 			case 4: op.mode = ALUF_SH_IMM; op.imm2 = util::sext(c, 5); op.c = b; break;          // Si,>>#m,Sk
 			case 5: op.mode = ALUF_SH_REG; op.d = b; op.b = c; break;                             // Si,>>Sj,Sk

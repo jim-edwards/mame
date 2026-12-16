@@ -20,7 +20,8 @@
     - The cache is write-back and allocates on a store miss, one access
       late: the tags stay as they were, the way field already points at
       the way to fill and bit 29 is set, until the next access through the
-      cache, when the line is filled and the store lands.
+      cache or the fill time, whichever comes first, when the line is
+      filled and the store lands.
     - DMA neither sees nor updates the cache.
 
     The instruction cache, set up by icachectl the same way, keeps its
@@ -107,7 +108,8 @@ u32 nuon_mpe_device::dcache_fill(u32 addr, const cache_shape &c)
 	return way;
 }
 
-// a store that missed lands, with its line, at the next access
+// a store that missed lands, with its line, at the next access or once
+// the line has had time to arrive
 void nuon_mpe_device::dcache_finish_store()
 {
 	if (!m_dc_store_pending)
@@ -180,6 +182,7 @@ void nuon_mpe_device::dcache_store(u32 addr, u32 data, int bytes)
 		m_dc_store_addr = addr;
 		m_dc_store_data = data;
 		m_dc_store_bytes = bytes;
+		m_dc_store_due = total_cycles() + (addr >= 0x80000000 ? FILL_OTHER : FILL_MAIN);
 		u32 const fill = (BIT(m_config[2], 12, 2) + 1) % c.ways;
 		m_config[2] = (m_config[2] & ~0x3000U) | (fill << 12) | DC_FILLING;
 		return;
@@ -217,8 +220,11 @@ u32 nuon_mpe_device::icache_locate(u32 addr)
 	u32 const tag = m_program.read_dword(tag_addr);
 	if (!(tag & TAG_VALID) || (tag & ~(c.block - 1)) != line)
 	{
+		// a line of the MPE's own memory (the BIOS runs code from data
+		// RAM this way) comes from there, others over the buses
+		bool const local = line >= 0x20000000 && line < 0x20800000;
 		for (u32 i = 0; i < c.block; i += 4)
-			m_program.write_dword(data + i, m_bus_read(line + i));
+			m_program.write_dword(data + i, local ? m_program.read_dword(line + i) : m_bus_read(line + i));
 		m_program.write_dword(tag_addr, line | TAG_VALID);
 		m_stall += IFILL;
 	}
