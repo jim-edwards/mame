@@ -586,8 +586,9 @@ TIMER_CALLBACK_MEMBER(n5xx_state::quickload_start)
 // at even addresses, then reads or writes that register's bytes at odd ones.
 // Registers 00-9f are bytes.  a0-ff are longs, sent high byte first: the
 // servo commands 00-5f, whose 16-bit data is the long's top half (20-5f are
-// filter coefficients).  Command 1e sets an address in the servo's memory, 1f
-// writes there, and d9 reads it back (high byte first).
+// filter coefficients).  Command 1e sets an address in the servo's memory
+// (bit 12 the bank, bit 8 the page, bits 0-7 the word), 1f writes there and
+// steps the address on, and d9 reads it back (high byte first).
 uint8_t n5xx_state::sic1_r(offs_t offset)
 {
 	if (!BIT(offset, 0))
@@ -958,16 +959,20 @@ void n5xx_state::sic1_servo_command(uint8_t command, uint16_t data)
 		break;
 
 	case 0x05:
-		// a track jump: bits 0-7 the number of tracks, bit 15 set for inwards
-		track_jump(BIT(data, 15) ? -int(data & 0xff) : int(data & 0xff));
+	{
+		// a jump: bits 0-9 the count, bit 15 set for inwards; bits 13-14 are
+		// 10 for a sled move, 8 tracks a count
+		int const tracks = (data & 0x3ff) * (BIT(data, 13, 2) == 2 ? 8 : 1);
+		track_jump(BIT(data, 15) ? -tracks : tracks);
 		break;
+	}
 
 	case 0x1e:
 		m_sic1_address = data;
 		break;
 
 	case 0x1f:
-		m_sic1_ram[m_sic1_address] = data;
+		m_sic1_ram[m_sic1_address++] = data;
 		break;
 	}
 }
