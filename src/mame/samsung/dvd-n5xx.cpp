@@ -268,7 +268,10 @@ Host CPU (TMP91C219F) memory map
   400000-7fffff  CS3: the S5L1454 (SIC1) host port. A0 picks the index (even) or data (odd) register; the program
                  uses 500000-500001. 1+N waits from DSPWAIT.
   f80000-ffffff  CS2: MIC2 flash, 256KB, read only (its PGM pin is tied high)
-  P83-P85 talk to the KA1462 RF amplifier (RFDATA, STB, RFCLK); AN0-AN3 read SENSE, SLOCK, MIRR and RFO.
+  P83-P85 talk to the KA1462 RF amplifier (RFDATA, STB, RFCLK); AN0-AN3 (PA1-PA4) read SENSE, SLOCK, MIRR and RFO.
+  P10-P13 are the deck's CLOSE and OPEN switches, FR (an output) and LIMITSW. P53 and P54 drive the tray motor
+  open and closed. PZ2 resets the S5L1454. P90 (INT5) and P94 (TB0's capture input) share a line that pulses
+  during the focus search. PA0, behind a 100 ohm resistor, must read high before each servo command.
   The DSP's interrupt (DSPIRQ) most likely reaches INT0, which the program sets up on a falling edge.
 
 Reset
@@ -276,7 +279,8 @@ Reset
 
 Not known yet
   - The front controller's side of Sally, and its messages.
-  - The S5L1454's registers.
+  - Most of the S5L1454's registers: the servo commands are partly mapped, the byte registers (the disc data
+    path) not at all. See sic1_r.
   - The NUON's instruction ROM (its boot loader) and MPE 0's 16KB data ROM are not dumped.
 
 
@@ -290,10 +294,12 @@ Emulation status of the other chips
                     controller sets it up over its 3-wire interface (CS1, CCLK, CDTI) and drives its mute and reset.
   PLL1700E (NIC13)  Not emulated. Makes the audio clocks from the 27MHz the NUON outputs on X_VCLK.
   MM1540A           Analogue video output driver; nothing to emulate.
-  TMP91C219F        TMP91C219, running the MIC2 program. Sally passes its messages; SIC1 is a logged stub.
+  TMP91C219F        TMP91C219, running the MIC2 program. Sally passes its messages.
   uPD78F0233        The schematic calls it a uPD780232. Stood in for by the uPD78053; its internal flash is not dumped.
   KS999F (NIC7)     Partly: the host link, and messages to the front controller complete. See sally_r.
-  S5L1462A, S5L1454A  Not emulated.
+  S5L1454A (SIC1)   Partly: a model of what its servo reports back, enough for the MIC2 program's start-up
+                    and calibration, with the tray, the sled and the RF amplifier's trims. No disc yet.
+  S5L1462A (RIC1)   Only its serial registers are kept, for the model above.
 
 *************************************************************************/
 
@@ -347,6 +353,17 @@ private:
 
 	uint8_t sic1_r(offs_t offset);
 	void sic1_w(offs_t offset, uint8_t data);
+	void sic1_servo_command(uint8_t command, uint16_t data);
+	uint16_t sic1_servo_read(uint16_t address);
+
+	// the deck: tray and sled
+	uint8_t host_port1_r();
+	void host_port5_w(uint8_t data);
+	void host_portz_w(uint8_t data);
+	void host_port8_w(uint8_t data);
+	void rf_write(uint8_t reg, uint8_t data);
+	TIMER_CALLBACK_MEMBER(deck_tick);
+	emu_timer *m_deck_timer = nullptr;
 
 	// NIC7 "Sally"
 	uint32_t sally_r(offs_t offset, uint32_t mem_mask);
@@ -365,6 +382,21 @@ private:
 	virtual void machine_start() override ATTR_COLD;
 
 	uint8_t m_sic1_index = 0;
+	uint8_t m_sic1_byte = 0;         // which byte of a long register is next
+	uint32_t m_sic1_long = 0;
+	uint16_t m_sic1_command[0x40]{}; // the servo commands' last data
+	uint16_t m_sic1_address = 0;
+	std::unique_ptr<uint16_t[]> m_sic1_ram;
+
+	static constexpr int TRAY_TRAVEL = 100; // ticks of 10ms
+	static constexpr int SLED_TRAVEL = 300;
+	int m_tray = 0;      // 0 closed, TRAY_TRAVEL open
+	uint8_t m_tray_motor = 0;
+	int m_sled = 50;     // 0 at the inner limit
+	uint8_t m_host_port8 = 0;
+	uint16_t m_rf_shift = 0;
+	uint8_t m_rf_bits = 0;
+	uint8_t m_rf_reg[16]{};
 
 	uint8_t m_sally_out[14]{};  // the bytes the NUON writes
 	uint8_t m_sally_in[14]{};   // the bytes it reads back
@@ -380,7 +412,22 @@ void n5xx_state::machine_start()
 {
 	m_quickload_timer = timer_alloc(FUNC(n5xx_state::quickload_start), this);
 	m_sally_panel_timer = timer_alloc(FUNC(n5xx_state::sally_panel_done), this);
+	m_sic1_ram = std::make_unique<uint16_t[]>(0x10000);
+	m_deck_timer = timer_alloc(FUNC(n5xx_state::deck_tick), this);
+	m_deck_timer->adjust(attotime::from_msec(10), 0, attotime::from_msec(10));
+	save_item(NAME(m_tray));
+	save_item(NAME(m_tray_motor));
+	save_item(NAME(m_sled));
+	save_item(NAME(m_host_port8));
+	save_item(NAME(m_rf_shift));
+	save_item(NAME(m_rf_bits));
+	save_item(NAME(m_rf_reg));
 	save_item(NAME(m_sic1_index));
+	save_item(NAME(m_sic1_byte));
+	save_item(NAME(m_sic1_long));
+	save_item(NAME(m_sic1_command));
+	save_item(NAME(m_sic1_address));
+	save_pointer(NAME(m_sic1_ram), 0x10000);
 	save_item(NAME(m_sally_out));
 	save_item(NAME(m_sally_in));
 	save_item(NAME(m_sally_status));
@@ -457,20 +504,168 @@ TIMER_CALLBACK_MEMBER(n5xx_state::quickload_start)
 	mpe3.write_dword(0x20500000, 2);                // mpectl: go
 }
 
-// TODO: the S5L1454's registers are not known; this only logs what the host does with them
+// The S5L1454's host port, as the MIC2 program uses it.  It writes an index
+// at even addresses, then reads or writes that register's bytes at odd ones.
+// Registers 00-9f are bytes.  a0-df are longs, sent high byte first: a0-bf
+// are the servo commands 00-1f, whose 16-bit data is the long's top half.
+// Command 1e sets an address in the servo's memory, 1f writes there, and d9
+// reads it back (high byte first).
+// TODO: the byte registers are not known; this only logs what the host does with them
 uint8_t n5xx_state::sic1_r(offs_t offset)
 {
-	if (!machine().side_effects_disabled())
-		LOG("%s: SIC1 %s read\n", machine().describe_context(), BIT(offset, 0) ? util::string_format("register %02x", m_sic1_index) : "index");
-	return 0;
+	if (!BIT(offset, 0))
+		return m_sic1_index;
+
+	uint8_t data = 0;
+	if (m_sic1_index == 0xd9)
+	{
+		data = BIT(sic1_servo_read(m_sic1_address), m_sic1_byte ? 0 : 8, 8);
+		if (!machine().side_effects_disabled())
+			m_sic1_byte ^= 1;
+	}
+	else if (!machine().side_effects_disabled())
+		LOG("%s: SIC1 register %02x read\n", machine().describe_context(), m_sic1_index);
+	return data;
 }
 
 void n5xx_state::sic1_w(offs_t offset, uint8_t data)
 {
-	if (BIT(offset, 0))
-		LOG("%s: SIC1 register %02x = %02x\n", machine().describe_context(), m_sic1_index, data);
-	else
+	if (!BIT(offset, 0))
+	{
 		m_sic1_index = data;
+		m_sic1_byte = 0;
+	}
+	else if (m_sic1_index >= 0xa0 && m_sic1_index < 0xe0)
+	{
+		m_sic1_long = (m_sic1_long << 8) | data;
+		if (++m_sic1_byte == 4)
+		{
+			m_sic1_byte = 0;
+			if (m_sic1_index < 0xc0)
+				sic1_servo_command(m_sic1_index - 0xa0, m_sic1_long >> 16);
+			else
+				LOG("%s: SIC1 register %02x = %08x\n", machine().describe_context(), m_sic1_index, m_sic1_long);
+		}
+	}
+	else
+		LOG("%s: SIC1 register %02x = %02x\n", machine().describe_context(), m_sic1_index, data);
+}
+
+// What the servo measures.  The program trims the RF amplifier's offsets
+// until these cross zero, so each falls as its trim rises.
+uint16_t n5xx_state::sic1_servo_read(uint16_t address)
+{
+	switch (address)
+	{
+	case 0x1083: // measured after command 11 2000, trimmed with RF register 5
+		return int16_t((0x80 - m_rf_reg[5]) * 0x40);
+	case 0x1085: // after command 11 a000, trimmed with RF register 4
+		return int16_t((0x80 - m_rf_reg[4]) * 0x40);
+	}
+	return m_sic1_ram[address];
+}
+
+void n5xx_state::sic1_servo_command(uint8_t command, uint16_t data)
+{
+	LOG("%s: SIC1 servo command %02x %04x\n", machine().describe_context(), command, data);
+	m_sic1_command[command] = data;
+	switch (command)
+	{
+	case 0x08:
+		// the mode, in the top byte: after a reset the program waits until it
+		// reads back in the bottom byte of 1000
+		m_sic1_ram[0x1000] = data >> 8;
+		break;
+
+	case 0x1e:
+		m_sic1_address = data;
+		break;
+
+	case 0x1f:
+		m_sic1_ram[m_sic1_address] = data;
+		break;
+	}
+}
+
+// The deck's switches and motors, as the MIC2 program drives them.  The
+// tray motor is on P53 (open) and P54 (close); the tray's switches are on P10
+// (fully closed) and P11 (fully open), low when made.  The sled's limit switch
+// (LIMITSW) is on P13, high at the inner limit.  The sled motor is driven by
+// the S5L1454: servo command 04, with bit 14 set to move and bit 13 inwards.
+uint8_t n5xx_state::host_port1_r()
+{
+	uint8_t data = 0xff;
+	if (m_tray == 0)
+		data &= ~0x01;
+	if (m_tray == TRAY_TRAVEL)
+		data &= ~0x02;
+	if (m_sled != 0)
+		data &= ~0x08;
+	return data;
+}
+
+void n5xx_state::host_port5_w(uint8_t data)
+{
+	m_tray_motor = BIT(data, 3, 2);
+}
+
+void n5xx_state::host_portz_w(uint8_t data)
+{
+	// PZ2 resets the S5L1454 (RSTB)
+	if (!BIT(data, 2))
+	{
+		std::fill_n(m_sic1_command, std::size(m_sic1_command), 0);
+		std::fill_n(m_sic1_ram.get(), 0x10000, 0);
+	}
+}
+
+// P83-P85 shift 16 bits out, high bit first: a register number, then its
+// value.  P84 is high for the whole write and P85 clocks each bit (P83) in on
+// its rising edge.  Register 6 steps the sled: the program counts it up to
+// move out and down to move in.
+void n5xx_state::host_port8_w(uint8_t data)
+{
+	if (BIT(data, 4))
+	{
+		if (!BIT(m_host_port8, 4))
+			m_rf_bits = 0;
+		else if (BIT(data, 5) && !BIT(m_host_port8, 5))
+		{
+			m_rf_shift = (m_rf_shift << 1) | BIT(data, 3);
+			m_rf_bits++;
+		}
+	}
+	else if (BIT(m_host_port8, 4) && m_rf_bits == 16)
+		rf_write(m_rf_shift >> 8, m_rf_shift & 0xff);
+	m_host_port8 = data;
+}
+
+void n5xx_state::rf_write(uint8_t reg, uint8_t data)
+{
+	LOG("RF register %d = %02x\n", reg, data);
+	if (reg == 6)
+	{
+		int8_t const step = data - m_rf_reg[6];
+		m_sled = std::clamp(m_sled + step, 0, int(SLED_TRAVEL));
+	}
+	m_rf_reg[reg & 15] = data;
+}
+
+TIMER_CALLBACK_MEMBER(n5xx_state::deck_tick)
+{
+	if (m_tray_motor == 1 && m_tray < TRAY_TRAVEL)
+		m_tray++;
+	else if (m_tray_motor == 2 && m_tray > 0)
+		m_tray--;
+
+	uint16_t const sled = m_sic1_command[0x04];
+	if (BIT(sled, 14))
+	{
+		if (BIT(sled, 13))
+			m_sled = std::max(m_sled - 1, 0);
+		else
+			m_sled = std::min(m_sled + 1, SLED_TRAVEL);
+	}
 }
 
 // Sally, as far as the HAL and the MIC2 program show it (none of this is
@@ -624,6 +819,10 @@ void n5xx_state::n501(machine_config &config)
 	m_maincpu->tx_byte().set(FUNC(n5xx_state::sally_host_w)); // TXD0 to Sally
 	m_maincpu->rx_clocked().set(FUNC(n5xx_state::sally_host_r)); // RXD0 from Sally
 	m_maincpu->port7_write().set(FUNC(n5xx_state::sally_host_port7_w)); // P71 is SRQ0, Sally's RRQ0 is INT1 on P70
+	m_maincpu->port1_read().set(FUNC(n5xx_state::host_port1_r));
+	m_maincpu->port5_write().set(FUNC(n5xx_state::host_port5_w));
+	m_maincpu->portz_write().set(FUNC(n5xx_state::host_portz_w));
+	m_maincpu->port8_write().set(FUNC(n5xx_state::host_port8_w));
 
 	// video hardware
 	screen_device &screen(SCREEN(config, "screen")); // TODO: timing should come from the NUON's video output unit
