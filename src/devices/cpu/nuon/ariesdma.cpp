@@ -265,8 +265,12 @@ u32 nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 	}
 	bool const z_moves = z && zcmp != 7;
 
+	// with DUP, every pixel comes from the first long
+	bool const dup = flags & DMA_DUP;
 	auto const mpe_read = [&] (u32 k) -> u64
 	{
+		if (dup)
+			k = mpe_bits == 64 ? 0 : k % (32 / mpe_bits);
 		u32 const bit = k * mpe_bits;
 		u32 const addr = internal + (bit >> 5) * 4;
 		if (mpe_bits == 64)
