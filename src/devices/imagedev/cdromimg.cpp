@@ -234,6 +234,13 @@ bool cdrom_image_device::read_data(uint32_t lbasector, void *buffer, uint32_t da
 	return 0;
 }
 
+uint32_t cdrom_image_device::get_dvd_sector_count() const
+{
+	if (m_dvdrom_handle)
+		return m_dvdrom_handle->get_sector_count();
+	return 0;
+}
+
 bool cdrom_image_device::read_subcode(uint32_t lbasector, void *buffer, bool phys)
 {
 	if (m_cdrom_handle)
