@@ -29,17 +29,19 @@
     the counters reach vidVint and vidHint, once a frame.
 
     The picture is the border color with the main channel over it, then
-    the overlay.  What is shown so far is what the N501's player uses at
-    start-up: a main channel of 32-bit pixels (mode 2) in a cluster map
-    and an overlay of 8-bit pixels through the color lookup table (mode
-    9), each placed by its window, one pixel to four ticks of the 54 MHz
-    video clock, and both fields drawn together.
+    the overlay, each in its window, one pixel to four ticks of the 54 MHz
+    video clock, both fields drawn together.  The main channel shows 16-
+    or 32-bit pixels (modes 1 to 3), scaled across by pixHscale; the
+    overlay those, or 4- or 8-bit pixels through the color lookup table
+    (modes 0 and 9), with pixel doubling.  An overlay pixel's transparency
+    runs from 0 (opaque) to ff (transparent): the fourth byte of a 32-bit
+    pixel or color, or one level for all 16-bit pixels; a color of all
+    zeros is always transparent.
 
     TODO:
-    - the other pixel modes, MPEG frames, and which register picks the
-      cluster layout
-    - scaling (pixHscale and the DMA controller's step registers), the
-      fetch count and offsets, and blending by alpha
+    - the triple and double buffer modes (4 to 8) and MPEG frames
+    - which line each field starts at (the software's own choices are
+      assumed), the fetch length and offsets, filtering
     - the sub-picture unit
     - screen timing from the video registers
 */
@@ -80,15 +82,20 @@ enum : u32
 	MAIN_VEND = 0x0b0,
 	OVERLAY_VSTART = 0x0b4,
 	OVERLAY_VEND = 0x0b8,
-	CLUT = 0x200         // 256 colors, one a register: Y, Cr, Cb, unused
+	OVERLAY_CTRL = 0x150, // pixel doubling, a 16-bit overlay's transparency
+	CLUT = 0x200          // 256 colors, one a register: Y, Cr, Cb, transparency
 };
 
 // vidCtrl
-constexpr u32 CTRL_MAIN_MODE = 0, CTRL_MAIN_ON = 7, CTRL_OVERLAY_ON = 15, CTRL_OVERLAY_MODE = 16;
+constexpr u32 CTRL_MAIN_MODE = 0, CTRL_MAIN_ON = 7, CTRL_OVERLAY_ON = 15, CTRL_OVERLAY_MODE = 16, CTRL_CLUT_HIGH = 25;
 
-// a channel's DMA controller registers: the base (in 128-byte units) and
-// the map's width in columns of tiles, a cluster group counting as one
-constexpr u32 CHANNEL_BASE = 0x0, CHANNEL_COLUMNS = 0x8;
+// a channel's DMA controller registers: the base (in 128-byte units), the
+// map's width in columns of tiles (a cluster group counting as one), the
+// map lines for each line of a field (register 9 bits 21-20) and whether
+// the map is in clusters (bit 14), and the vertical step (1.14, bit 0 a
+// flag); the bits of register 9 are as the N501's software sets them for
+// maps of each kind
+constexpr u32 CHANNEL_BASE = 0x0, CHANNEL_COLUMNS = 0x8, CHANNEL_FIELD = 0x9, CHANNEL_VSTEP = 0xd;
 
 // where the picture starts: the tick of a line and the line of a field the
 // N501's BIOS puts its full-screen windows at
@@ -276,54 +283,119 @@ u32 nuon_aries2_device::ycrcb_to_rgb(u32 ycrcb)
 	return rgb_t(clamp(y + 409 * cr), clamp(y - 100 * cb - 208 * cr), clamp(y + 516 * cb));
 }
 
-u32 nuon_aries2_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
+// One channel's setup for a picture: the map it shows and where
+struct nuon_aries2_device::video_channel
+{
+	bool on = false;
+	int bits = 0;             // bits per pixel in SDRAM
+	bool clut = false;        // 4 and 8 bits: through the color lookup table
+	bool z = false;           // pixels with Z (mode 3)
+	bool cluster = false;
+	u32 base = 0, xsize = 0;  // the map: base address, width in 8 pixels
+	int x0 = 0, x1 = 0;       // the window: first pixel and the one after
+	int y0 = 0, y1 = 0;       // and first and last line, both fields
+	u32 hstep = 0x800;        // map pixels to a screen pixel, 3.11
+	u32 vlines = 1;           // map lines a field line moves on: 2 when
+	u32 vstep = 0x4000;       // the fields are interleaved, then scaled
+	u32 hfirst = 0;           // the first pixel's position, 2.11
+	u32 clut_high = 0;        // the upper bits of a 4-bit pixel's color
+	u8 alpha16 = 0;           // a 16-bit overlay's transparency
+};
+
+nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
+{
+	video_channel c;
+	u32 const ctrl = vdg(VID_CTRL);
+	if (!BIT(ctrl, overlay ? CTRL_OVERLAY_ON : CTRL_MAIN_ON))
+		return c;
+	u32 const mode = BIT(ctrl, overlay ? CTRL_OVERLAY_MODE : CTRL_MAIN_MODE, 5);
+	switch (mode)
+	{
+	case 0: c.bits = 4; c.clut = true; break;
+	case 1: c.bits = 16; break;
+	case 2: c.bits = 32; break;
+	case 3: c.bits = 32; c.z = true; break;
+	case 9: c.bits = 8; c.clut = true; break;
+	default:
+		LOGVIDEO("%s channel mode %d not shown\n", overlay ? "overlay" : "main", mode);
+		return c;
+	}
+	// the main channel takes neither CLUT mode
+	if (!overlay && c.clut)
+		return c;
+
+	u32 const *const dmac = m_dmac_channel[overlay ? 1 : 0];
+	c.cluster = BIT(dmac[CHANNEL_FIELD], 14);
+	int const tile_width = 128 / c.bits; // pixels across a tile row
+	c.on = true;
+	c.base = dmac[CHANNEL_BASE] << 7;
+	c.xsize = BIT(dmac[CHANNEL_COLUMNS], 0, 10) * tile_width * (c.cluster ? 2 : 1) / 8;
+	c.x0 = (int(vdg(overlay ? OVERLAY_HSTART : MAIN_HSTART)) - int(ACTIVE_HSTART)) / 4;
+	c.x1 = (int(vdg(overlay ? OVERLAY_HEND : MAIN_HEND)) - int(ACTIVE_HSTART)) / 4;
+	c.y0 = (int(vdg(overlay ? OVERLAY_VSTART : MAIN_VSTART)) - int(ACTIVE_VSTART)) * 2;
+	c.y1 = (int(vdg(overlay ? OVERLAY_VEND : MAIN_VEND)) - int(ACTIVE_VSTART)) * 2 + 1;
+	// a map of whole frames, fetched a field at a time, moves on two lines
+	// for each line of a field (the software sets 2 in register 9, and
+	// starts the second field a line down); a map of one field, one line
+	if (BIT(dmac[CHANNEL_FIELD], 20, 2))
+		c.vlines = BIT(dmac[CHANNEL_FIELD], 20, 2);
+	if (dmac[CHANNEL_VSTEP] & ~1U)
+		c.vstep = dmac[CHANNEL_VSTEP] & ~1U;
+	if (overlay)
+	{
+		c.hstep = BIT(vdg(OVERLAY_CTRL), 8) ? 0x400 : 0x800; // pixel doubling
+		c.clut_high = BIT(ctrl, CTRL_CLUT_HIGH, 4) << 4;
+		c.alpha16 = BIT(vdg(OVERLAY_CTRL), 0, 8);
+	}
+	else
+	{
+		u32 const hscale = vdg(PIX_HSCALE);
+		if (BIT(hscale, 16, 14))
+			c.hstep = BIT(hscale, 16, 14);
+		c.hfirst = BIT(hscale, 0, 13);
+	}
+	return c;
+}
+
+// a channel's pixel at (mx, my) of its map: Y, Cr, Cb and transparency
+// (0 opaque, ff transparent) in bytes 3 to 0
+u32 nuon_aries2_device::video_pixel(const video_channel &c, u32 mx, u32 my, bool overlay)
 {
 	address_space &sdram = space(AS_MAIN_BUS);
-	u32 const ctrl = vdg(VID_CTRL);
+	bool low;
+	u32 const addr = c.base + pixel_offset(c.xsize, mx, my, c.bits, c.cluster, c.z, low);
+	switch (c.bits)
+	{
+	case 4:
+	{
+		u8 const byte = sdram.read_byte(addr);
+		return vdg(CLUT + (c.clut_high | (low ? byte & 15 : byte >> 4)));
+	}
+	case 8:
+		return vdg(CLUT + sdram.read_byte(addr));
+	case 16:
+	{
+		// expanded with zeros below; an overlay's 16-bit pixels take one
+		// transparency for all
+		u16 const p = sdram.read_word(addr);
+		u32 const ycrcb = (BIT(p, 10, 6) << 26) | (BIT(p, 5, 5) << 19) | (BIT(p, 0, 5) << 11);
+		return overlay ? ycrcb | c.alpha16 : ycrcb;
+	}
+	default:
+	{
+		u32 const p = sdram.read_dword(addr);
+		u32 const pixel = BIT(mx, 0) ? std::rotl<u32>(p, 16) : p;
+		return overlay ? pixel : pixel & ~0xffU;
+	}
+	}
+}
+
+u32 nuon_aries2_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
+{
 	bitmap.fill(ycrcb_to_rgb(vdg(VID_BORDER) << 8), cliprect);
-
-	// a channel's pixel at (x, y) of its window, or nothing
-	struct channel
+	for (int overlay = 0; overlay < 2; overlay++)
 	{
-		bool on;
-		int bits;
-		bool cluster;
-		u32 base, xsize;
-		int x0, x1, y0, y1;
-	};
-	auto const setup = [this] (bool on, u32 mode, int n, u32 hstart, u32 hend, u32 vstart, u32 vend, int main) -> channel
-	{
-		channel c{};
-		if (!on)
-			return c;
-		if (main && mode == 2)
-		{
-			c.bits = 32;
-			c.cluster = true;
-		}
-		else if (!main && mode == 9)
-			c.bits = 8;
-		else
-		{
-			LOGVIDEO("%s channel mode %d not shown\n", main ? "main" : "overlay", mode);
-			return c;
-		}
-		int const tile_width = 128 / c.bits; // pixels across a tile row
-		c.on = true;
-		c.base = m_dmac_channel[n][CHANNEL_BASE] << 7;
-		c.xsize = BIT(m_dmac_channel[n][CHANNEL_COLUMNS], 0, 10) * tile_width * (c.cluster ? 2 : 1) / 8;
-		c.x0 = (int(vdg(hstart)) - int(ACTIVE_HSTART)) / 4;
-		c.x1 = (int(vdg(hend)) - int(ACTIVE_HSTART)) / 4;
-		c.y0 = (int(vdg(vstart)) - int(ACTIVE_VSTART)) * 2;
-		c.y1 = (int(vdg(vend)) - int(ACTIVE_VSTART)) * 2 + 1;
-		return c;
-	};
-	channel const layers[2] = {
-		setup(BIT(ctrl, CTRL_MAIN_ON), BIT(ctrl, CTRL_MAIN_MODE, 5), 0, MAIN_HSTART, MAIN_HEND, MAIN_VSTART, MAIN_VEND, 1),
-		setup(BIT(ctrl, CTRL_OVERLAY_ON), BIT(ctrl, CTRL_OVERLAY_MODE, 5), 1, OVERLAY_HSTART, OVERLAY_HEND, OVERLAY_VSTART, OVERLAY_VEND, 0) };
-
-	for (channel const &c : layers)
-	{
+		video_channel const c = video_setup(overlay);
 		if (!c.on)
 			continue;
 		int const top = std::max(cliprect.min_y, c.y0), bottom = std::min(cliprect.max_y, c.y1);
@@ -331,22 +403,23 @@ u32 nuon_aries2_device::screen_update(screen_device &screen, bitmap_rgb32 &bitma
 		for (int y = top; y <= bottom; y++)
 		{
 			u32 *const dest = &bitmap.pix(y);
+			// both fields at once: the line of the field, and the field
+			u32 const line = (y - c.y0) >> 1, field = (y - c.y0) & 1;
+			u32 const my = u32(u64(line) * c.vlines * c.vstep / 0x4000) + (c.vlines > 1 ? field : 0);
 			for (int x = left; x <= right; x++)
 			{
-				u32 const mx = x - c.x0, my = y - c.y0;
-				bool low;
-				u32 const addr = c.base + pixel_offset(c.xsize, mx, my, c.bits, c.cluster, false, low);
-				if (c.bits == 32)
+				u32 const mx = (c.hfirst + (x - c.x0) * c.hstep) >> 11;
+				u32 const pixel = video_pixel(c, mx, my, overlay);
+				// in the overlay, a color of all zeros is transparent
+				u32 const alpha = (overlay && !(pixel & ~0xffU)) ? 0xff : pixel & 0xff;
+				if (!alpha)
+					dest[x] = ycrcb_to_rgb(pixel);
+				else if (alpha != 0xff)
 				{
-					u32 const pixel = sdram.read_dword(addr);
-					dest[x] = ycrcb_to_rgb(BIT(mx, 0) ? std::rotl<u32>(pixel, 16) : pixel);
-				}
-				else
-				{
-					// a color of all zeros is transparent
-					u32 const color = vdg(CLUT + sdram.read_byte(addr));
-					if (color & 0xffffff00)
-						dest[x] = ycrcb_to_rgb(color);
+					// transparency: 0 shows the pixel, ff what is under it
+					rgb_t const over = ycrcb_to_rgb(pixel), under = dest[x];
+					auto const mix = [alpha] (u8 a, u8 b) { return u8((a * (255 - alpha) + b * alpha) / 255); };
+					dest[x] = rgb_t(mix(over.r(), under.r()), mix(over.g(), under.g()), mix(over.b(), under.b()));
 				}
 			}
 		}
