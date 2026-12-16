@@ -298,6 +298,7 @@ Emulation status of the other chips
 #include "cpu/nuon/aries.h"
 #include "cpu/tlcs900/tmp91c219.h"
 #include "cpu/upd78k/upd78k0.h"
+#include "imagedev/snapquik.h"
 #include "machine/i2cmem.h"
 
 #include "screen.h"
@@ -327,6 +328,12 @@ private:
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
+	// where a quickloaded program goes in Main Bus SDRAM, and the loader
+	static constexpr u32 QUICKLOAD_BASE = 0x40400000, QUICKLOAD_LOADER = QUICKLOAD_BASE - 0x100;
+	DECLARE_QUICKLOAD_LOAD_MEMBER(quickload_cb);
+	TIMER_CALLBACK_MEMBER(quickload_start);
+	emu_timer *m_quickload_timer = nullptr;
+
 	uint8_t sic1_r(offs_t offset);
 	void sic1_w(offs_t offset, uint8_t data);
 	uint32_t sally_r(offs_t offset, uint32_t mem_mask);
@@ -343,12 +350,74 @@ private:
 
 void n5xx_state::machine_start()
 {
+	m_quickload_timer = timer_alloc(FUNC(n5xx_state::quickload_start), this);
 	save_item(NAME(m_sic1_index));
 }
 
 uint32_t n5xx_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
 	return m_nuon->screen_update(screen, bitmap, cliprect);
+}
+
+// A NUON program (COFF) loaded as a NUON disc's would be, without the disc:
+// once the player is up, MPE 3 is pointed at a few instructions that do
+// what the BIOS's _LoadGame does after reading the file from the disc
+// (_BiosResume, which unloads the player, then _CacheConfigX), then hand
+// the file to _MemLoadCoff to load and start on MPE 3.  The file goes in
+// Main Bus SDRAM from QUICKLOAD_BASE, the instructions just below it.
+QUICKLOAD_LOAD_MEMBER(n5xx_state::quickload_cb)
+{
+	static constexpr u32 QUICKLOAD_MAX = 0x400000;
+	static const u16 loader[] = {
+		0x8900, 0x8090, 0x95c0, 0xbe20, // st_s #$20101000,sp
+		0x8c03, 0xb000, 0xdfe0,         // mv_s #$80760000,r31
+		0x8d8a, 0x8000, 0xdc01,         // mv_s #$b1500001,r0
+		0x8c00, 0x0019, 0xdc98,         // mv_s #$80000338,r4 (_BiosResume)
+		0x9224, 0xbf00,                 // jsr (r4),nop
+		0x9401, 0xb610,                 // mv_s #513,r0
+		0x9422, 0xb601,                 // mv_s #34,r1
+		0x8c00, 0x0018, 0xdc88,         // mv_s #$80000308,r4 (_CacheConfigX)
+		0x9224, 0xbf00,                 // jsr (r4),nop
+		0xdc03,                         // mv_s #3,r0 (on MPE 3)
+		0x8a02, 0x0000, 0xdc20,         // mv_s #$40400000,r1 (the file, at QUICKLOAD_BASE)
+		0xdc41,                         // mv_s #1,r2 (run it)
+		0xdc60,                         // mv_s #0,r3
+		0x8c00, 0x000b, 0xdc90,         // mv_s #$80000170,r4 (_MemLoadCoff)
+		0x9224, 0xbf00,                 // jsr (r4),nop
+		0x9220, 0xb800 };               // bra .,nop
+
+	u64 const length = image.length();
+	if (length < 20 || length > QUICKLOAD_MAX)
+		return std::make_pair(image_error::INVALIDLENGTH, "The program is too short or longer than 4 MB");
+	std::vector<u8> file(length);
+	if (image.fread(file.data(), length) != length)
+		return std::make_pair(image_error::UNSPECIFIED, "Could not read the program");
+	if (file[0] != 0x01 || file[1] != 0x20)
+		return std::make_pair(image_error::INVALIDIMAGE, "Not a NUON COFF program");
+
+	address_space &sdram = m_nuon->space(nuon_aries2_device::AS_MAIN_BUS);
+	for (u32 i = 0; i < length; i++)
+		sdram.write_byte(QUICKLOAD_BASE + i, file[i]);
+	for (u32 i = 0; i < std::size(loader); i++)
+		sdram.write_word(QUICKLOAD_LOADER + i * 2, loader[i]);
+
+	// the player runs threads on MPE 3, switched by its interrupt handlers;
+	// the loader takes over its own thread, the next time that runs
+	m_quickload_timer->adjust(attotime::zero, 0, attotime::from_usec(10));
+	return std::make_pair(std::error_condition(), std::string());
+}
+
+TIMER_CALLBACK_MEMBER(n5xx_state::quickload_start)
+{
+	// the player's program is at 80010000, and no interrupt is being handled
+	address_space &mpe3 = m_nuon->mpe(3).space(AS_PROGRAM);
+	u32 const pc = mpe3.read_dword(0x20500070);
+	if (pc < 0x80010000 || pc >= 0x80400000 || (mpe3.read_dword(0x205000f0) & 0x22))
+		return;
+	m_quickload_timer->adjust(attotime::never);
+	mpe3.write_dword(0x20500000, 1);                // mpectl: go clear
+	mpe3.write_dword(0x20500070, QUICKLOAD_LOADER); // pcexec
+	mpe3.write_dword(0x20500000, 2);                // mpectl: go
 }
 
 // TODO: the S5L1454's registers are not known; this only logs what the host does with them
@@ -449,6 +518,9 @@ void n5xx_state::n501(machine_config &config)
 	// AK4382A, fed over I2S by the NUON's audio interface
 
 	SOFTWARE_LIST(config, "dvd_list").set_original("nuon");
+
+	// the player has drawn its start-up screen by then
+	QUICKLOAD(config, "quickload", "cof", attotime::from_seconds(5)).set_load_callback(FUNC(n5xx_state::quickload_cb));
 }
 
 
