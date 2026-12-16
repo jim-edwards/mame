@@ -52,9 +52,9 @@ private:
 	void bus_write(u32 addr, u32 data);
 
 	// DMA (ariesdma.cpp)
-	void dma_request(u8 mpe, bool other_bus, u32 command);
-	void dma_linear(u8 mpe, bool other_bus, const u32 *cmd);
-	void dma_pixel(u8 mpe, const u32 *cmd);
+	attotime dma_request(u8 mpe, bool other_bus, u32 command);
+	u32 dma_linear(u8 mpe, bool other_bus, const u32 *cmd);
+	u32 dma_pixel(u8 mpe, const u32 *cmd);
 	u32 dma_internal(u8 mpe, u32 flags, u32 addr) const;
 	bool dma_fits(u32 addr) const;
 
@@ -67,6 +67,9 @@ private:
 	address_space_config m_other_bus_config;
 
 	required_device_array<nuon_mpe_device, 4> m_mpe;
+
+	// when the Main Bus, and each MPE's Other Bus transfers, are free again
+	attotime m_main_bus_free, m_other_bus_free[4];
 };
 
 DECLARE_DEVICE_TYPE(NUON_ARIES2, nuon_aries2_device)

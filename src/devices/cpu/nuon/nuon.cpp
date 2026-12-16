@@ -157,6 +157,8 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_comm_rx_at));
 	save_item(NAME(m_comm_tx_until));
 	save_item(NAME(m_dma_active));
+	save_item(NAME(m_dma_head));
+	save_item(NAME(m_dma_due));
 	save_item(NAME(m_dc_store_pending));
 	save_item(NAME(m_dc_store_addr));
 	save_item(NAME(m_dc_store_data));
@@ -190,6 +192,7 @@ void nuon_mpe_device::reset_mpe()
 	m_comm_rx_seen = m_comm_tx_sending = m_comm_tx_refused = false;
 	m_comm_rx_at = m_comm_tx_until = attotime::zero;
 	m_dma_active[0] = m_dma_active[1] = 0;
+	m_dma_head[0] = m_dma_head[1] = 0;
 	m_dc_store_pending = false;
 	m_stall = 0;
 	m_dc_store_addr = m_dc_store_data = 0;
@@ -223,6 +226,7 @@ u32 nuon_mpe_device::ctl_read(u16 slot)
 	case CTL_ODMACTL:
 		// priority, and the commands still active (the command is taken at
 		// once, so nothing is ever pending)
+		dma_check();
 		return (m_ctl[slot] & 0x60) | std::min<u8>(m_dma_active[slot == CTL_ODMACTL], 15);
 	case CTL_COMMCTL:
 		return (comm_rx_visible() ? 0x80000000 : 0) | (m_comm_rx_source << 16) | (m_comm_tx_full ? 0x8000 : 0)
@@ -322,11 +326,15 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 	{
 		bool const other = slot == CTL_ODMACPTR;
 		m_ctl[slot] = data;
+		if (m_dma_active[other] == DMA_QUEUE)
+		{
+			LOG("DMA queue full; command at %08x dropped\n", data);
+			break;
+		}
+		attotime const now = executing() ? local_time() : machine().time();
+		attotime const due = m_dma_request.isnull() ? now : m_dma_request(m_number, other, data & ~15U);
+		m_dma_due[other][(m_dma_head[other] + m_dma_active[other]) % DMA_QUEUE] = due;
 		m_dma_active[other]++;
-		if (m_dma_request.isnull())
-			dma_done(other);
-		else
-			m_dma_request(m_number, other, data & ~15U);
 		break;
 	}
 	case CTL_COMMCTL:
@@ -442,11 +450,19 @@ bool nuon_mpe_device::comm_rx_visible()
 	return true;
 }
 
-void nuon_mpe_device::dma_done(bool other_bus)
+// commands finish in order, each when the bus has moved its data
+void nuon_mpe_device::dma_check()
 {
-	if (m_dma_active[other_bus])
-		m_dma_active[other_bus]--;
-	m_ctl[CTL_INTSRC] |= other_bus ? INT_ODMADONE : INT_MDMADONE;
+	attotime const now = executing() ? local_time() : machine().time();
+	for (int bus = 0; bus < 2; bus++)
+	{
+		while (m_dma_active[bus] && now >= m_dma_due[bus][m_dma_head[bus]])
+		{
+			m_dma_head[bus] = (m_dma_head[bus] + 1) % DMA_QUEUE;
+			m_dma_active[bus]--;
+			m_ctl[CTL_INTSRC] |= bus ? INT_ODMADONE : INT_MDMADONE;
+		}
+	}
 }
 
 bool nuon_mpe_device::dma_fits(u32 addr) const
@@ -627,6 +643,7 @@ void nuon_mpe_device::step()
 	else if (m_comm_tx_full && !m_comm_tx_sending)
 		comm_transmit();
 	comm_rx_visible();
+	dma_check();
 
 	m_serial++;
 	bool const in_delay_slot = m_branch_slots != 0;

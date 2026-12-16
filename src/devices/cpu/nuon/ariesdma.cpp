@@ -36,8 +36,21 @@
     x (with V, y) down from the start instead of up, B the other one; x
     wraps at 1024.
 
+    A transfer takes a fixed time plus a time per long, by bus and
+    direction, and keeps its bus busy a little longer after the MPE sees it
+    done, so transfers one after another cost more a long than one alone.
+    Transfers on the Main Bus wait for each other's, whichever MPE asked;
+    on the Other Bus they wait only for the same MPE's.  Fitted to
+    nuon-probe on an N501: one transfer at a time (dmatick, runs 14 and
+    15), back to back (T5, runs 12 and 15), and against another MPE's.
+    The player's times vary between runs, by as much as 2x at some
+    lengths, presumably with what else is on the bus; the fits leave
+    those outliers out.
+
     TODO:
-    - timing: a command completes at once
+    - contention from video and the other units on the buses
+    - pixel transfer timing: costed as a linear one moving as many longs
+      as the pixels fill in MPE memory, unmeasured
     - the sparse and byte/word linear modes, chaining and batches
     - direct pixel commands, the MPEG and triple and double buffer types
 */
@@ -55,6 +68,14 @@
 #define LOGDMA(...) LOGMASKED(LOG_DMA, __VA_ARGS__)
 
 namespace {
+
+// a transfer's cost in MPE ticks: base + per_long * longs / 100 until the
+// MPE sees it done, and the bus busy DMA_RECOVERY + tail * longs / 100 more
+struct dma_cost { u32 base, per_long, tail; };
+u32 const DMA_RECOVERY = 13;
+dma_cost const DMA_COST[2][2] = {
+	{ { 14, 102, 103 }, { 26, 141, 50 } },  // Main Bus: write, read
+	{ { 43, 171, 48 }, { 47, 173, 32 } } }; // Other Bus: write, read
 
 enum : u32
 {
@@ -109,30 +130,40 @@ u32 pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool cluster, bool z_tiles, 
 
 } // anonymous namespace
 
-void nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command)
+attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command)
 {
 	address_space &local = m_mpe[mpe]->space(AS_PROGRAM);
 	u32 cmd[6];
 	for (int i = 0; i < 6; i++)
 		cmd[i] = local.read_dword(command + i * 4);
 
+	u32 longs = 0;
 	switch (BIT(cmd[0], 14, 2))
 	{
 	case 0:
-		dma_linear(mpe, other_bus, cmd);
+		longs = dma_linear(mpe, other_bus, cmd);
 		break;
 	case 3:
 		if (other_bus)
 			LOGDMA("MPE %d: pixel DMA on the Other Bus\n", mpe);
 		else
-			dma_pixel(mpe, cmd);
+			longs = dma_pixel(mpe, cmd);
 		break;
 	default:
 		LOGDMA("MPE %d: DMA command type %d not emulated (%08x %08x %08x %08x)\n", mpe, BIT(cmd[0], 14, 2),
 				cmd[0], cmd[1], cmd[2], cmd[3]);
 		break;
 	}
-	m_mpe[mpe]->dma_done(other_bus);
+
+	// the data moves now; the MPE sees the transfer finish when the bus
+	// would have, after the ones before it
+	dma_cost const &cost = DMA_COST[other_bus][BIT(cmd[0], 13)];
+	attotime &free = other_bus ? m_other_bus_free[mpe] : m_main_bus_free;
+	attotime const now = m_mpe[mpe]->executing() ? m_mpe[mpe]->local_time() : machine().time();
+	attotime const start = std::max(now, free);
+	attotime const done = start + m_mpe[mpe]->clocks_to_attotime(cost.base + (cost.per_long * longs + 50) / 100);
+	free = done + m_mpe[mpe]->clocks_to_attotime(DMA_RECOVERY + (cost.tail * longs + 50) / 100);
+	return done;
 }
 
 // an internal address as a bus address: local addresses are the
@@ -152,7 +183,8 @@ bool nuon_aries2_device::dma_fits(u32 addr) const
 	return m_mpe[BIT(addr, 23, 2)]->dma_fits(0x20000000 | (addr & 0x007fffff));
 }
 
-void nuon_aries2_device::dma_linear(u8 mpe, bool other_bus, const u32 *cmd)
+// returns how many longs it moved
+u32 nuon_aries2_device::dma_linear(u8 mpe, bool other_bus, const u32 *cmd)
 {
 	address_space &bus = space(other_bus ? AS_OTHER_BUS : AS_MAIN_BUS);
 	u32 const flags = cmd[0];
@@ -165,14 +197,14 @@ void nuon_aries2_device::dma_linear(u8 mpe, bool other_bus, const u32 *cmd)
 	if (BIT(flags, 0, 5))
 	{
 		LOGDMA("MPE %d: linear DMA mode %02x not emulated\n", mpe, BIT(flags, 0, 5));
-		return;
+		return 0;
 	}
 	if (direct)
 	{
 		for (u32 i = 0; i < longs; i++)
 			if (dma_fits(base + i * 4))
 				bus.write_dword(base + i * 4, cmd[2]);
-		return;
+		return longs;
 	}
 
 	u32 const internal = dma_internal(mpe, flags, cmd[2] & ~3U);
@@ -186,9 +218,11 @@ void nuon_aries2_device::dma_linear(u8 mpe, bool other_bus, const u32 *cmd)
 			continue;
 		bus.write_dword(dst, dup ? first : bus.read_dword(src));
 	}
+	return longs;
 }
 
-void nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
+// returns how many longs of MPE memory it moved
+u32 nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 {
 	address_space &bus = space(AS_MAIN_BUS);
 	u32 const flags = cmd[0];
@@ -206,7 +240,7 @@ void nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 	if (flags & (DMA_DIRECT | (1U << 29)))
 	{
 		LOGDMA("MPE %d: direct or chained pixel DMA not emulated\n", mpe);
-		return;
+		return 0;
 	}
 
 	// sizes in SDRAM and in MPE memory, in bits; type 8 is 32-bit pixels in
@@ -225,7 +259,7 @@ void nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 	case 8: dram_bits = 16; mpe_bits = 32; break;
 	default:
 		LOGDMA("MPE %d: pixel DMA type %d not emulated\n", mpe, type);
-		return;
+		return 0;
 	}
 	bool const z_moves = z && zcmp != 7;
 
@@ -339,5 +373,6 @@ void nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 				dram_write(zaddr, dram_bits, false, swap ? std::rotl<u32>(zval, 16) : zval);
 		}
 	}
+	return (xlen * ylen * mpe_bits + 31) / 32;
 }
 

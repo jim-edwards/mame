@@ -156,10 +156,14 @@ void nuon_aries2_device::other_bus_map(address_map &map)
 
 void nuon_aries2_device::device_start()
 {
+	save_item(NAME(m_main_bus_free));
+	save_item(NAME(m_other_bus_free));
 }
 
 void nuon_aries2_device::device_reset()
 {
+	m_main_bus_free = attotime::zero;
+	std::fill(std::begin(m_other_bus_free), std::end(m_other_bus_free), attotime::zero);
 }
 
 // MPE n's local memory, as the buses see it at 20000000 + n * 00800000

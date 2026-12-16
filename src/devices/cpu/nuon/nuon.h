@@ -41,10 +41,9 @@ public:
 	bool comm_receive(u8 from, const u32 *packet, u8 info, const attotime &arrival);
 
 	// DMA: writing a command pointer hands the command at that local
-	// address to this; dma_done says when it has finished
-	using dma_request_delegate = device_delegate<void (u8 mpe, bool other_bus, u32 command)>;
+	// address to this, which says when it will have finished
+	using dma_request_delegate = device_delegate<attotime (u8 mpe, bool other_bus, u32 command)>;
 	template <typename... T> void set_dma_request(T &&... args) { m_dma_request.set(std::forward<T>(args)...); }
-	void dma_done(bool other_bus);
 
 	// whether DMA finds memory at a local address (on an N501 it writes
 	// nothing from the holes in the local windows)
@@ -276,9 +275,13 @@ private:
 	// Communication Bus interface
 	comm_send_delegate m_comm_send;
 
-	// DMA, per bus (0 Main, 1 Other): commands accepted and not done
+	// DMA, per bus (0 Main, 1 Other): commands accepted and not done, and
+	// when each finishes, oldest first
+	static constexpr unsigned DMA_QUEUE = 16;
 	dma_request_delegate m_dma_request;
 	u8 m_dma_active[2];
+	u8 m_dma_head[2];
+	attotime m_dma_due[2][DMA_QUEUE];
 
 	// the buses and the data cache's store miss waiting to land
 	bus_read_delegate m_bus_read;
@@ -294,6 +297,7 @@ private:
 	bool m_comm_rx_seen, m_comm_tx_sending, m_comm_tx_refused;
 	attotime m_comm_rx_at, m_comm_tx_until;   // when a packet arrives; when the one sent has gone
 	bool comm_rx_visible();
+	void dma_check();
 
 	std::vector<pending_write> m_writes;
 	u32 m_serial;
