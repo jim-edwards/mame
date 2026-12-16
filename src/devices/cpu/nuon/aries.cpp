@@ -85,7 +85,8 @@ enum : u32
 	MISC_TIMER_PRESCALE = 0x000,
 	MISC_TIMER0 = 0x001,
 	MISC_TIMER1 = 0x002,
-	MISC_TIMER2 = 0x003
+	MISC_TIMER2 = 0x003,
+	MISC_CTRL = 0x200
 };
 
 } // anonymous namespace
@@ -112,6 +113,8 @@ nuon_aries2_device::nuon_aries2_device(const machine_config &mconfig, const char
 	, m_main_bus_config("main_bus", ENDIANNESS_BIG, 32, 32, 0, address_map_constructor(FUNC(nuon_aries2_device::main_bus_map), this))
 	, m_other_bus_config("other_bus", ENDIANNESS_BIG, 32, 32, 0, address_map_constructor(FUNC(nuon_aries2_device::other_bus_map), this))
 	, m_mpe(*this, "mpe%u", 0U)
+	, m_ctrl_exchange(*this)
+	, m_ctrl_reset(*this)
 {
 }
 
@@ -172,6 +175,18 @@ void nuon_aries2_device::device_start()
 	for (auto &t : m_system_timer)
 		t = timer_alloc(FUNC(nuon_aries2_device::system_timer), this);
 	m_video_beam = timer_alloc(FUNC(nuon_aries2_device::video_beam), this);
+
+	m_ctrl_exchange.resolve();
+	m_ctrl_reset.resolve();
+	m_ctrl_timer = timer_alloc(FUNC(nuon_aries2_device::ctrl_done), this);
+	m_ctrl_forward_timer = timer_alloc(FUNC(nuon_aries2_device::ctrl_forward), this);
+	save_item(NAME(m_ctrl_tx));
+	save_item(NAME(m_ctrl_tx_command));
+	save_item(NAME(m_ctrl_tx_pending));
+	save_item(NAME(m_ctrl_rx));
+	save_item(NAME(m_ctrl_flags));
+	save_item(NAME(m_ctrl_shared));
+	save_item(NAME(m_ctrl_busy));
 }
 
 void nuon_aries2_device::device_reset()
@@ -187,6 +202,16 @@ void nuon_aries2_device::device_reset()
 		t->adjust(attotime::never);
 	m_video_beam->adjust(attotime::never);
 	std::fill(std::begin(m_other_bus_free), std::end(m_other_bus_free), attotime::zero);
+
+	m_ctrl_timer->adjust(attotime::never);
+	m_ctrl_forward_timer->adjust(attotime::never);
+	for (int i = 0; i < 2; i++)
+	{
+		m_ctrl_tx[i] = m_ctrl_rx[i] = m_ctrl_flags[i] = 0;
+		m_ctrl_tx_command[i] = m_ctrl_tx_pending[i] = false;
+	}
+	m_ctrl_shared = 0;
+	m_ctrl_busy = false;
 }
 
 // MPE n's local memory, as the buses see it at 20000000 + n * 00800000
@@ -325,12 +350,19 @@ u32 nuon_aries2_device::misc_io_read(u32 reg)
 {
 	if (reg >= MISC_TIMER0 && reg <= MISC_TIMER2)
 		return system_timer_count(reg - MISC_TIMER0);
+	if (reg >= MISC_CTRL && reg < MISC_CTRL + 0x100)
+		return ctrl_read(reg);
 	LOGCOMM("%s: miscellaneous IO register %x read, not emulated\n", machine().describe_context(), reg);
 	return misc(reg);
 }
 
 void nuon_aries2_device::misc_io_write(u32 reg, u32 data)
 {
+	if (reg >= MISC_CTRL && reg < MISC_CTRL + 0x100)
+	{
+		ctrl_write(reg, data);
+		return;
+	}
 	misc(reg) = data;
 	switch (reg)
 	{
