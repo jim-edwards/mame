@@ -18,11 +18,12 @@
 
     The display fetch itself belongs to the DMA controller (unit 71),
     which holds a set of registers for each video channel.  A packet to it
-    carries four writes, one a long: with bit 30 set, one of its own
-    registers (number in bits 29-24, data in 23-0; the BIOS sets SDRAM up
-    this way); with bits 31 and 30 clear, a channel's register (channel in
-    bits 29-28, register in 27-24, data in 23-0).  Register 0 is the
-    channel's base address in units of 128 bytes.
+    carries four commands, one a long: with bit 31 clear, a register write,
+    with bit 30 set to one of its own registers (number in bits 29-24, data
+    in 23-0; the BIOS sets SDRAM up this way) and with it clear to a
+    channel's register (channel in bits 29-28, register in 27-24, data in
+    23-0).  Register 0 is the channel's base address in units of 128 bytes.
+    With bit 31 set, the controller answers (see dmac_command).
 
     The beam position interrupt (intsrc bit 31 on every MPE) comes when
     the counters reach vidVint and vidHint, once a frame.
@@ -181,19 +182,48 @@ void nuon_aries2_device::video_out_write_mode2(u32 packed)
 	video_out_write(reg, value);
 }
 
-void nuon_aries2_device::dmac_write(u32 packed)
+// One long of a packet to the DMA controller.  With bit 31 clear it is a
+// register write; with bit 31 set, a command the controller answers with
+// a packet whose first long is the result.  Commands 78-7b (in bits 31-25)
+// test bits (mask in bits 7-0) of one of 256 semaphores (number in bits
+// 23-16) or of the semaphore register and set (78, 7a) or clear (79, 7b)
+// them, answering with the bits as they were; the others answer 0.
+bool nuon_aries2_device::dmac_command(u32 command, u32 &result)
 {
-	u32 const data = BIT(packed, 0, 24);
-	if (BIT(packed, 31))
-		LOGVIDEO("DMA controller long %08x ignored\n", packed);
-	else if (BIT(packed, 30))
+	u32 const data = BIT(command, 0, 24);
+	if (!BIT(command, 31))
 	{
-		LOGVIDEO("DMA controller register %02x = %06x\n", BIT(packed, 24, 6), data);
-		m_dmac[BIT(packed, 24, 6)] = data;
+		if (BIT(command, 30))
+		{
+			LOGVIDEO("DMA controller register %02x = %06x\n", BIT(command, 24, 6), data);
+			m_dmac[BIT(command, 24, 6)] = data;
+		}
+		else
+		{
+			LOGVIDEO("DMA controller channel %d register %x = %06x\n", BIT(command, 28, 2), BIT(command, 24, 4), data);
+			m_dmac_channel[BIT(command, 28, 2)][BIT(command, 24, 4)] = data;
+		}
+		return false;
 	}
-	else
+
+	u8 const mask = BIT(command, 0, 8);
+	u8 &bits = BIT(command, 26) ? m_dmac_semaphore_reg : m_dmac_semaphore[BIT(command, 16, 8)];
+	switch (BIT(command, 25, 7))
 	{
-		LOGVIDEO("DMA controller channel %d register %x = %06x\n", BIT(packed, 28, 2), BIT(packed, 24, 4), data);
-		m_dmac_channel[BIT(packed, 28, 2)][BIT(packed, 24, 4)] = data;
+	case 0x78:
+	case 0x7a:
+		result = bits & mask;
+		bits |= mask;
+		break;
+	case 0x79:
+	case 0x7b:
+		result = bits & mask;
+		bits &= ~mask;
+		break;
+	default:
+		LOGVIDEO("DMA controller command %08x\n", command);
+		result = 0;
+		break;
 	}
+	return true;
 }
