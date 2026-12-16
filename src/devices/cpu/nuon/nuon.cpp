@@ -699,9 +699,12 @@ void nuon_mpe_device::step()
 	{
 		if (insn.ecu.mode & ECU_NOP_FORM)
 		{
-			// the two packets after it are dropped: two dead ticks
+			// the two packets after it are dropped: two dead ticks, in
+			// which results on their way move on as in any other
 			next = m_branch_target;
 			m_icount -= 2;
+			commit_writes();
+			commit_writes();
 		}
 		else
 			m_branch_slots = 2;
