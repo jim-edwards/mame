@@ -80,6 +80,9 @@ private:
 	void video_out_write_mode2(u32 packed);
 	bool dmac_command(u32 command, u32 &result);
 	static u32 ycrcb_to_rgb(u32 ycrcb);
+	struct video_channel;
+	video_channel video_setup(bool overlay);
+	u32 video_pixel(const video_channel &c, u32 mx, u32 my, bool overlay);
 	TIMER_CALLBACK_MEMBER(video_beam);
 	void start_video_beam();
 	u32 video_hlen();
