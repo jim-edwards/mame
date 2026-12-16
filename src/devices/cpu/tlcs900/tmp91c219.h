@@ -45,8 +45,10 @@ public:
 	auto portz_write() { return m_port_write[PORT_Z].bind(); }
 	template <size_t Bit> auto an_read() { return m_an_read[Bit].bind(); }
 
-	// serial channel 0, a byte at a time
+	// serial channel 0, a byte at a time; in I/O interface mode with SCLK0
+	// an output, the chip clocks each byte in itself and reads it from rx_clocked
 	auto tx_byte() { return m_tx_byte_cb.bind(); }
+	auto rx_clocked() { return m_rx_clocked_cb.bind(); }
 	void rx_byte(uint8_t data);
 
 	// TMRB0 capture inputs
@@ -118,6 +120,8 @@ private:
 	void tb0rg_w(offs_t offset, uint8_t data);
 	uint8_t tb0cp_r(offs_t offset);
 
+	bool sc0_clock_output() const;
+	void sc0_clock();
 	uint8_t sc0buf_r();
 	void sc0buf_w(uint8_t data);
 	uint8_t sc0cr_r();
@@ -207,6 +211,9 @@ private:
 
 	// serial channel 0
 	devcb_write8 m_tx_byte_cb;
+	devcb_read8 m_rx_clocked_cb;
+	uint8_t m_sc0_tx;
+	bool m_sc0_tx_full;
 	uint8_t m_sc0_rx;
 	bool m_sc0_rx_full;
 	uint8_t m_sc0_cr;

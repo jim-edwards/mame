@@ -136,6 +136,9 @@ tmp91c219_device::tmp91c219_device(const machine_config &mconfig, const char *ta
 	m_tb0_pre(0),
 	m_tb0_in{ 0, 0 },
 	m_tx_byte_cb(*this),
+	m_rx_clocked_cb(*this, 0xff),
+	m_sc0_tx(0),
+	m_sc0_tx_full(false),
 	m_sc0_rx(0),
 	m_sc0_rx_full(false),
 	m_sc0_cr(0),
@@ -298,6 +301,8 @@ void tmp91c219_device::device_start()
 	save_item(NAME(m_tb0_uc));
 	save_item(NAME(m_tb0_pre));
 	save_item(NAME(m_tb0_in));
+	save_item(NAME(m_sc0_tx));
+	save_item(NAME(m_sc0_tx_full));
 	save_item(NAME(m_sc0_rx));
 	save_item(NAME(m_sc0_rx_full));
 	save_item(NAME(m_sc0_cr));
@@ -367,6 +372,7 @@ void tmp91c219_device::device_reset()
 	m_tb0_uc = 0;
 	m_tb0_pre = 0;
 
+	m_sc0_tx_full = false;
 	m_sc0_rx_full = false;
 	m_sc0_cr = 0x00;
 	m_sc0_mod0 = 0x00;
@@ -919,20 +925,49 @@ void tmp91c219_device::rx_byte(uint8_t data)
 	set_int_flag(INTES0, 0x08);
 }
 
+// in I/O interface mode with SCLK0 an output (IOC clear), the chip clocks a
+// byte out when there is one to send, otherwise one in if receiving is enabled
+// and the last one has been read; either takes no time here
+bool tmp91c219_device::sc0_clock_output() const
+{
+	return BIT(m_sc0_mod0, 2, 2) == 0 && !BIT(m_sc0_cr, 0);
+}
+
+void tmp91c219_device::sc0_clock()
+{
+	if (m_sc0_tx_full)
+	{
+		m_sc0_tx_full = false;
+		m_tx_byte_cb(m_sc0_tx);
+		set_int_flag(INTES0, 0x80);
+	}
+	else if (BIT(m_sc0_mod0, 5) && !m_sc0_rx_full)
+	{
+		rx_byte(m_rx_clocked_cb());
+	}
+}
+
 uint8_t tmp91c219_device::sc0buf_r()
 {
+	uint8_t const data = m_sc0_rx;
 	if (!machine().side_effects_disabled())
 	{
 		m_sc0_rx_full = false;
 		m_int_reg[INTES0] &= ~0x08;
+		if (sc0_clock_output())
+			sc0_clock();
 	}
-	return m_sc0_rx;
+	return data;
 }
 
+// in I/O interface mode with SCLK0 an input the byte waits for the clock,
+// which the program here always gives by switching SCLK0 to an output
 void tmp91c219_device::sc0buf_w(uint8_t data)
 {
-	m_tx_byte_cb(data);
-	set_int_flag(INTES0, 0x80);
+	m_sc0_tx = data;
+	m_sc0_tx_full = true;
+	if (BIT(m_sc0_mod0, 2, 2) != 0 || sc0_clock_output())
+		sc0_clock();
 }
 
 // the error flags clear when read
@@ -946,7 +981,10 @@ uint8_t tmp91c219_device::sc0cr_r()
 
 void tmp91c219_device::sc0cr_w(uint8_t data)
 {
+	bool const was_output = sc0_clock_output();
 	m_sc0_cr = (m_sc0_cr & 0x9c) | (data & 0x63);
+	if (!was_output && sc0_clock_output())
+		sc0_clock();
 }
 
 uint8_t tmp91c219_device::sc0mod0_r()
