@@ -362,6 +362,13 @@ private:
 	void host_portz_w(uint8_t data);
 	void host_port8_w(uint8_t data);
 	void rf_write(uint8_t reg, uint8_t data);
+	uint16_t rfo_r();
+	void sled_move(int steps);
+	bool spindle_on() const { return m_sic1_command[0x38] >= 0x0100; }
+	uint8_t host_porta_r();
+	TIMER_CALLBACK_MEMBER(spindle_fg);
+	emu_timer *m_fg_timer = nullptr;
+	bool focus_locked() const { return (m_sic1_command[0x02] & 0x6000) != 0; }
 	TIMER_CALLBACK_MEMBER(deck_tick);
 	emu_timer *m_deck_timer = nullptr;
 
@@ -384,19 +391,22 @@ private:
 	uint8_t m_sic1_index = 0;
 	uint8_t m_sic1_byte = 0;         // which byte of a long register is next
 	uint32_t m_sic1_long = 0;
-	uint16_t m_sic1_command[0x40]{}; // the servo commands' last data
+	uint16_t m_sic1_command[0x60]{}; // the servo commands' last data
 	uint16_t m_sic1_address = 0;
 	std::unique_ptr<uint16_t[]> m_sic1_ram;
 
 	static constexpr int TRAY_TRAVEL = 100; // ticks of 10ms
 	static constexpr int SLED_TRAVEL = 300;
+	static constexpr attotime FG_PERIOD = attotime::from_usec(5120); // at the speed the program wants for a DVD's inner tracks
 	int m_tray = 0;      // 0 closed, TRAY_TRAVEL open
 	uint8_t m_tray_motor = 0;
 	int m_sled = 50;     // 0 at the inner limit
+	bool m_sled_limit = false;
 	uint8_t m_host_port8 = 0;
 	uint16_t m_rf_shift = 0;
 	uint8_t m_rf_bits = 0;
 	uint8_t m_rf_reg[16]{};
+	attotime m_focus_sweep = attotime::never; // when the last focus sweep (servo command 01) started
 
 	uint8_t m_sally_out[14]{};  // the bytes the NUON writes
 	uint8_t m_sally_in[14]{};   // the bytes it reads back
@@ -415,13 +425,17 @@ void n5xx_state::machine_start()
 	m_sic1_ram = std::make_unique<uint16_t[]>(0x10000);
 	m_deck_timer = timer_alloc(FUNC(n5xx_state::deck_tick), this);
 	m_deck_timer->adjust(attotime::from_msec(10), 0, attotime::from_msec(10));
+	m_fg_timer = timer_alloc(FUNC(n5xx_state::spindle_fg), this);
+	m_fg_timer->adjust(FG_PERIOD / 2, 0);
 	save_item(NAME(m_tray));
 	save_item(NAME(m_tray_motor));
 	save_item(NAME(m_sled));
+	save_item(NAME(m_sled_limit));
 	save_item(NAME(m_host_port8));
 	save_item(NAME(m_rf_shift));
 	save_item(NAME(m_rf_bits));
 	save_item(NAME(m_rf_reg));
+	save_item(NAME(m_focus_sweep));
 	save_item(NAME(m_sic1_index));
 	save_item(NAME(m_sic1_byte));
 	save_item(NAME(m_sic1_long));
@@ -506,10 +520,10 @@ TIMER_CALLBACK_MEMBER(n5xx_state::quickload_start)
 
 // The S5L1454's host port, as the MIC2 program uses it.  It writes an index
 // at even addresses, then reads or writes that register's bytes at odd ones.
-// Registers 00-9f are bytes.  a0-df are longs, sent high byte first: a0-bf
-// are the servo commands 00-1f, whose 16-bit data is the long's top half.
-// Command 1e sets an address in the servo's memory, 1f writes there, and d9
-// reads it back (high byte first).
+// Registers 00-9f are bytes.  a0-ff are longs, sent high byte first: the
+// servo commands 00-5f, whose 16-bit data is the long's top half (20-5f are
+// filter coefficients).  Command 1e sets an address in the servo's memory, 1f
+// writes there, and d9 reads it back (high byte first).
 // TODO: the byte registers are not known; this only logs what the host does with them
 uint8_t n5xx_state::sic1_r(offs_t offset)
 {
@@ -535,16 +549,13 @@ void n5xx_state::sic1_w(offs_t offset, uint8_t data)
 		m_sic1_index = data;
 		m_sic1_byte = 0;
 	}
-	else if (m_sic1_index >= 0xa0 && m_sic1_index < 0xe0)
+	else if (m_sic1_index >= 0xa0)
 	{
 		m_sic1_long = (m_sic1_long << 8) | data;
 		if (++m_sic1_byte == 4)
 		{
 			m_sic1_byte = 0;
-			if (m_sic1_index < 0xc0)
-				sic1_servo_command(m_sic1_index - 0xa0, m_sic1_long >> 16);
-			else
-				LOG("%s: SIC1 register %02x = %08x\n", machine().describe_context(), m_sic1_index, m_sic1_long);
+			sic1_servo_command(m_sic1_index - 0xa0, m_sic1_long >> 16);
 		}
 	}
 	else
@@ -561,6 +572,8 @@ uint16_t n5xx_state::sic1_servo_read(uint16_t address)
 		return int16_t((0x80 - m_rf_reg[5]) * 0x40);
 	case 0x1085: // after command 11 a000, trimmed with RF register 4
 		return int16_t((0x80 - m_rf_reg[4]) * 0x40);
+	case 0x10d7: // the program steps 1088 by how far this is from its target
+		return m_sic1_ram[0x1088];
 	}
 	return m_sic1_ram[address];
 }
@@ -571,6 +584,17 @@ void n5xx_state::sic1_servo_command(uint8_t command, uint16_t data)
 	m_sic1_command[command] = data;
 	switch (command)
 	{
+	case 0x00:
+		// 8000 stops the servos
+		if (BIT(data, 15))
+			m_sic1_command[0x02] = 0;
+		break;
+
+	case 0x01:
+		if (BIT(data, 15))
+			m_focus_sweep = machine().time();
+		break;
+
 	case 0x08:
 		// the mode, in the top byte: after a reset the program waits until it
 		// reads back in the bottom byte of 1000
@@ -590,8 +614,10 @@ void n5xx_state::sic1_servo_command(uint8_t command, uint16_t data)
 // The deck's switches and motors, as the MIC2 program drives them.  The
 // tray motor is on P53 (open) and P54 (close); the tray's switches are on P10
 // (fully closed) and P11 (fully open), low when made.  The sled's limit switch
-// (LIMITSW) is on P13, high at the inner limit.  The sled motor is driven by
-// the S5L1454: servo command 04, with bit 14 set to move and bit 13 inwards.
+// (LIMITSW) is on P13, low at the inner limit; it lets go a few steps out
+// from where it closes.  P13 also reads low while the focus servo is locked:
+// the program waits for that after turning it on with servo command 02.  The sled motor is driven by the S5L1454: servo
+// command 04, with bit 14 set to move and bit 13 inwards.
 uint8_t n5xx_state::host_port1_r()
 {
 	uint8_t data = 0xff;
@@ -599,7 +625,7 @@ uint8_t n5xx_state::host_port1_r()
 		data &= ~0x01;
 	if (m_tray == TRAY_TRAVEL)
 		data &= ~0x02;
-	if (m_sled != 0)
+	if (m_sled_limit || focus_locked())
 		data &= ~0x08;
 	return data;
 }
@@ -622,7 +648,7 @@ void n5xx_state::host_portz_w(uint8_t data)
 // P83-P85 shift 16 bits out, high bit first: a register number, then its
 // value.  P84 is high for the whole write and P85 clocks each bit (P83) in on
 // its rising edge.  Register 6 steps the sled: the program counts it up to
-// move out and down to move in.
+// move in and down to move out.
 void n5xx_state::host_port8_w(uint8_t data)
 {
 	if (BIT(data, 4))
@@ -646,9 +672,66 @@ void n5xx_state::rf_write(uint8_t reg, uint8_t data)
 	if (reg == 6)
 	{
 		int8_t const step = data - m_rf_reg[6];
-		m_sled = std::clamp(m_sled + step, 0, int(SLED_TRAVEL));
+		sled_move(-step);
 	}
 	m_rf_reg[reg & 15] = data;
+}
+
+// The RF level (RFO, on AN3), 10 bits.  During a focus sweep the lens passes
+// through focus on the disc, and the level rises while it does.  The MIC2
+// program takes a broad, high peak for a DVD.
+uint16_t n5xx_state::rfo_r()
+{
+	if (!m_focus_sweep.is_never())
+	{
+		attotime const since = machine().time() - m_focus_sweep;
+		if (since >= attotime::from_msec(5) && since < attotime::from_msec(60))
+			return 0x300;
+	}
+	return 0x100;
+}
+
+void n5xx_state::sled_move(int steps)
+{
+	m_sled = std::clamp(m_sled + steps, 0, int(SLED_TRAVEL));
+	if (m_sled == 0)
+		m_sled_limit = true;
+	else if (m_sled >= 3)
+		m_sled_limit = false;
+}
+
+// The spindle motor's FG output pulses P90 (INT5) and P94 (TB0IN1): timer B0
+// captures the time between pulses, and the program speeds the spindle up or
+// down (servo command 38) until that is in its window.  SENSE (PA1) is high
+// while the spindle is too slow, and SLOCK (PA2) high once it is locked.  For
+// now the spindle is at speed as soon as it is driven at all.
+TIMER_CALLBACK_MEMBER(n5xx_state::spindle_fg)
+{
+	if (param)
+	{
+		m_maincpu->set_input_line(TLCS900_INT5, CLEAR_LINE);
+		m_maincpu->tb0in1_w(0);
+		m_fg_timer->adjust(FG_PERIOD / 2, 0);
+	}
+	else
+	{
+		if (spindle_on())
+		{
+			m_maincpu->set_input_line(TLCS900_INT5, ASSERT_LINE);
+			m_maincpu->tb0in1_w(1);
+		}
+		m_fg_timer->adjust(FG_PERIOD / 2, 1);
+	}
+}
+
+uint8_t n5xx_state::host_porta_r()
+{
+	uint8_t data = 0xff;
+	if (spindle_on())
+		data &= ~0x02;
+	else
+		data &= ~0x04;
+	return data;
 }
 
 TIMER_CALLBACK_MEMBER(n5xx_state::deck_tick)
@@ -660,12 +743,7 @@ TIMER_CALLBACK_MEMBER(n5xx_state::deck_tick)
 
 	uint16_t const sled = m_sic1_command[0x04];
 	if (BIT(sled, 14))
-	{
-		if (BIT(sled, 13))
-			m_sled = std::max(m_sled - 1, 0);
-		else
-			m_sled = std::min(m_sled + 1, SLED_TRAVEL);
-	}
+		sled_move(BIT(sled, 13) ? -1 : 1);
 }
 
 // Sally, as far as the HAL and the MIC2 program show it (none of this is
@@ -823,6 +901,8 @@ void n5xx_state::n501(machine_config &config)
 	m_maincpu->port5_write().set(FUNC(n5xx_state::host_port5_w));
 	m_maincpu->portz_write().set(FUNC(n5xx_state::host_portz_w));
 	m_maincpu->port8_write().set(FUNC(n5xx_state::host_port8_w));
+	m_maincpu->an_read<3>().set(FUNC(n5xx_state::rfo_r));
+	m_maincpu->porta_read().set(FUNC(n5xx_state::host_porta_r));
 
 	// video hardware
 	screen_device &screen(SCREEN(config, "screen")); // TODO: timing should come from the NUON's video output unit
