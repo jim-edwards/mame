@@ -45,6 +45,10 @@ public:
 	using dma_request_delegate = device_delegate<attotime (u8 mpe, bool other_bus, u32 command)>;
 	template <typename... T> void set_dma_request(T &&... args) { m_dma_request.set(std::forward<T>(args)...); }
 
+	// a unit outside the MPE (the timers, the video time base) raising one
+	// of its interrupt sources (intsrc bits)
+	void raise_interrupt(u32 bits) { m_ctl[CTL_INTSRC] |= bits; }
+
 	// whether DMA finds memory at a local address (on an N501 it writes
 	// nothing from the holes in the local windows)
 	bool dma_fits(u32 addr) const;
