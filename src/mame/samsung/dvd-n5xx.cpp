@@ -348,7 +348,7 @@ void n5xx_state::machine_start()
 
 uint32_t n5xx_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
-	return 0;
+	return m_nuon->screen_update(screen, bitmap, cliprect);
 }
 
 // TODO: the S5L1454's registers are not known; this only logs what the host does with them

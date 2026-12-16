@@ -14,6 +14,8 @@
 
 #include "nuon.h"
 
+class screen_device;
+
 class nuon_aries2_device : public device_t, public device_memory_interface
 {
 public:
@@ -27,6 +29,9 @@ public:
 	nuon_aries2_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
 
 	nuon_mpe_device &mpe(int n) { return *m_mpe[n]; }
+
+	// the picture the video output unit sends (ariesvideo.cpp)
+	u32 screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
 protected:
 	// device_t implementation
@@ -52,6 +57,7 @@ private:
 	void bus_write(u32 addr, u32 data);
 
 	// DMA (ariesdma.cpp)
+	static u32 pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool cluster, bool z_tiles, bool &low_nibble);
 	attotime dma_request(u8 mpe, bool other_bus, u32 command);
 	u32 dma_linear(u8 mpe, bool other_bus, const u32 *cmd);
 	u32 dma_pixel(u8 mpe, const u32 *cmd);
@@ -73,6 +79,7 @@ private:
 	void video_out_write(u32 reg, u32 data);
 	void video_out_write_mode2(u32 packed);
 	bool dmac_command(u32 command, u32 &result);
+	static u32 ycrcb_to_rgb(u32 ycrcb);
 	TIMER_CALLBACK_MEMBER(video_beam);
 	void start_video_beam();
 	u32 video_hlen();
