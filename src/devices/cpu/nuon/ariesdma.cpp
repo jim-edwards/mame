@@ -54,7 +54,7 @@
     - pixel transfer timing: costed as a linear one moving as many longs
       as the pixels fill in MPE memory, unmeasured
     - the sparse and byte/word linear modes, chaining and batches
-    - direct pixel commands, the MPEG and triple and double buffer types
+    - the MPEG and triple and double buffer types
 */
 
 #include "emu.h"
@@ -239,9 +239,10 @@ u32 nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 	u8 const type = BIT(mode, 4, 4);
 	u8 const zcmp = BIT(mode, 1, 3);
 
-	if (flags & (DMA_DIRECT | (1U << 29)))
+	bool const direct = flags & DMA_DIRECT;
+	if (BIT(flags, 29) || (direct && read))
 	{
-		LOGDMA("MPE %d: direct or chained pixel DMA not emulated\n", mpe);
+		LOGDMA("MPE %d: chained pixel DMA, or a direct read, not emulated\n", mpe);
 		return 0;
 	}
 
@@ -265,10 +266,25 @@ u32 nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 	}
 	bool const z_moves = z && zcmp != 7;
 
-	// with DUP, every pixel comes from the first long
+	// with DUP, every pixel comes from the first long; a direct command
+	// carries its pixels in place of the internal address: in the upper
+	// half, one 16-bit pixel or two 8-bit or four 4-bit ones in turn, with
+	// a 16-bit Z in the lower half; a 32-bit pixel fills the long, and is
+	// its own Z
 	bool const dup = flags & DMA_DUP;
 	auto const mpe_read = [&] (u32 k) -> u64
 	{
+		if (direct)
+		{
+			u32 const data = cmd[4];
+			switch (dram_bits)
+			{
+			case 4: return BIT(data, 28 - 4 * (k & 3), 4);
+			case 8: return BIT(data, 24 - 8 * (k & 1), 8);
+			case 16: return type == 8 ? data >> 16 : z_moves ? data : data >> 16;
+			default: return mpe_bits == 64 ? (u64(data) << 32) | data : data;
+			}
+		}
 		if (dup)
 			k = mpe_bits == 64 ? 0 : k % (32 / mpe_bits);
 		u32 const bit = k * mpe_bits;
@@ -369,7 +385,7 @@ u32 nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 			{
 			case 5: pixel = z_moves ? u32(v >> 16) : u32(v); zval = u32(v) & 0xffff; break;
 			case 6: pixel = z_moves ? u32(v >> 32) : u32(v); zval = u32(v); break;
-			case 8: pixel = (BIT(v, 26, 6) << 10) | (BIT(v, 19, 5) << 5) | BIT(v, 11, 5); break;
+			case 8: pixel = direct ? u32(v) : (BIT(v, 26, 6) << 10) | (BIT(v, 19, 5) << 5) | BIT(v, 11, 5); break;
 			default: pixel = u32(v); break;
 			}
 			if (z_moves && zcmp && inhibit(dram_read(zaddr, dram_bits, false), zval))
