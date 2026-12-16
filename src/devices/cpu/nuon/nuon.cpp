@@ -610,6 +610,9 @@ bool nuon_mpe_device::take_interrupt()
 		level = 1;
 	if (!level)
 		return false;
+	// results still on their way (a load in the packet before) land in
+	// those ticks, before the handler can save the registers
+	commit_writes(true);
 	m_ctl[level == 2 ? CTL_RZI2 : CTL_RZI1] = m_pc;
 	m_ctl[CTL_INTCTL] |= level == 2 ? IMASK_HW2 : IMASK_HW1;
 	m_pc = m_ctl[level == 2 ? CTL_INTVEC2 : CTL_INTVEC1] & ~1U;
