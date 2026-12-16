@@ -41,6 +41,12 @@ public:
 	template <typename... T> void set_ctrl_exchange(T &&... args) { m_ctrl_exchange.set(std::forward<T>(args)...); }
 	template <typename... T> void set_ctrl_reset(T &&... args) { m_ctrl_reset.set(std::forward<T>(args)...); }
 
+	// the coded data interface (ariescdi.cpp): whether it can take 16 more
+	// bytes (CVREQ), and bytes from the drive, the first of them the top
+	// of a sector (CVTOP) when top is set
+	bool cdi_request() const;
+	void cdi_write(const u8 *data, unsigned count, bool top);
+
 protected:
 	// device_t implementation
 	virtual void device_start() override ATTR_COLD;
@@ -76,7 +82,7 @@ private:
 	// registers (longs, by register address / 4)
 	static constexpr unsigned IO_UNITS = 11, IO_REGS = 0x400;
 	bool comm_send(u8 from, u8 target, const u32 *packet, u8 info);
-	bool comm_answer(u8 from, u8 unit, u32 first, u32 second);
+	bool comm_answer(u8 from, u8 unit, u32 first, u32 second, u8 info = 0);
 	u32 io_read(u8 from, u8 unit, u32 reg);
 	void io_write(u8 unit, u32 reg, u32 data);
 	u32 misc_io_read(u32 reg);
@@ -102,6 +108,17 @@ private:
 	void ctrl_write(u32 reg, u32 data);
 	TIMER_CALLBACK_MEMBER(ctrl_done);
 	TIMER_CALLBACK_MEMBER(ctrl_forward);
+
+	// the coded data interface (74)
+	static constexpr unsigned CDI_FIFO = 64; // a guess: its size is not known
+	static constexpr u16 SECTOR_NONE = 0xffff;
+	void cdi_start();
+	void cdi_reset();
+	void cdi_clear();
+	void cdi_byte(u8 data, bool top);
+	void cdi_queue(u8 data, bool top);
+	bool cdi_command(u8 from, const u32 *packet, u8 info);
+	TIMER_CALLBACK_MEMBER(cdi_send);
 
 	// the miscellaneous IO unit (69) and its system timers
 	u32 &misc(u32 reg) { return m_io[4][reg & (IO_REGS - 1)]; }
@@ -141,6 +158,17 @@ private:
 	u32 m_dmac_channel[4][16];
 	u8 m_dmac_semaphore[256];
 	u8 m_dmac_semaphore_reg;
+
+	emu_timer *m_cdi_timer;
+	u32 m_cdi_config;
+	u32 m_cdi_reg[10];
+	u8 m_cdi_fifo[CDI_FIFO];
+	bool m_cdi_fifo_top[CDI_FIFO]; // the first byte of a sector
+	u16 m_cdi_fifo_head;
+	u16 m_cdi_fifo_count;
+	u16 m_cdi_sector_pos;          // the byte of the sector coming in
+	u32 m_cdi_id;                  // the sector's ID, as it comes in
+	bool m_cdi_passing;            // whether the sector goes on to the MPE
 };
 
 DECLARE_DEVICE_TYPE(NUON_ARIES2, nuon_aries2_device)
