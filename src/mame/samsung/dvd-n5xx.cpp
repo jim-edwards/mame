@@ -281,7 +281,6 @@ Not known yet
   - The front controller's side of Sally, and its messages.
   - What most of the S5L1454's servo commands do. Its data processor's registers follow Samsung's datasheet; see
     sic1_data_r.
-  - The NUON's coded data interface, which takes the sectors the S5L1454 sends.
   - The NUON's instruction ROM (its boot loader) and MPE 0's 16KB data ROM are not dumped.
 
 
@@ -300,7 +299,7 @@ Emulation status of the other chips
   KS999F (NIC7)     Partly: the host link, and messages to the front controller complete. See sally_r.
   S5L1454A (SIC1)   Partly: a model of what its servo reports back, enough for the MIC2 program's start-up
                     and calibration, with the tray, the sled and the RF amplifier's trims; and of its data
-                    processor's buffer, filled from a DVD image (CHD). Sectors it sends go nowhere yet.
+                    processor's buffer, filled from a DVD image (CHD), and the sectors it sends the NUON.
   S5L1462A (RIC1)   Only its serial registers are kept, for the model above.
 
 *************************************************************************/
@@ -377,6 +376,8 @@ private:
 	uint32_t sector_id(uint32_t psn) const;
 	void read_sector(uint32_t psn, uint8_t *data);
 	void buffer_sector();
+	static uint16_t sector_iec(uint32_t id);
+	static uint32_t sector_edc(uint8_t const *header, uint8_t const *data);
 	TIMER_CALLBACK_MEMBER(transfer_tick);
 	emu_timer *m_transfer_timer = nullptr;
 
@@ -427,7 +428,6 @@ private:
 	// so a unit number is also the sector's place in the buffer.
 	static constexpr uint32_t DRAM_SIZE = 0x80000;
 	static constexpr uint16_t UNIT_NONE = 0x3ff;
-	static constexpr attotime TRANSFER_PERIOD = attotime::from_usec(500); // 2064 bytes, one each 240ns
 	static uint16_t next_unit(uint16_t unit) { return (unit & 0x0f) != 0x0f ? unit + 1 : ((unit & 0xf0) == 0xc0 ? 0 : (unit & 0xf0) + 0x10); }
 	static bool unit_valid(uint16_t unit) { return unit < 0xd0; }
 	std::unique_ptr<uint8_t[]> m_dram;
@@ -438,6 +438,9 @@ private:
 	uint16_t m_unit_t = 0x1ff;  // the next sector to go to the NUON
 	uint16_t m_waiting = 0;     // sectors descrambled and not yet sent
 	uint16_t m_to_send = 0;     // sectors left to send (3a/3b)
+	uint8_t m_sending[12 + 0x800 + 4]; // the sector going out
+	uint16_t m_sending_size = 0;
+	uint16_t m_sent = 0;        // how much of it has gone
 
 	static constexpr int TRAY_TRAVEL = 100; // ticks of 10ms
 	static constexpr int SLED_TRAVEL = 300;
@@ -488,6 +491,9 @@ void n5xx_state::machine_start()
 	save_item(NAME(m_unit_t));
 	save_item(NAME(m_waiting));
 	save_item(NAME(m_to_send));
+	save_item(NAME(m_sending));
+	save_item(NAME(m_sending_size));
+	save_item(NAME(m_sent));
 	m_transfer_timer = timer_alloc(FUNC(n5xx_state::transfer_tick), this);
 	dsp_reset();
 	m_fg_timer->adjust(fg_period() / 2, 0);
@@ -707,7 +713,10 @@ void n5xx_state::sic1_data_w(uint8_t reg, uint8_t data)
 	case 0x11:
 		// bit 6 cancels a transfer
 		if (BIT(data, 6))
+		{
 			m_transfer_timer->adjust(attotime::never);
+			m_sent = 0;
+		}
 		break;
 
 	case 0x12:
@@ -718,7 +727,10 @@ void n5xx_state::sic1_data_w(uint8_t reg, uint8_t data)
 		{
 			m_unit_t = unit_r(0x34);
 			m_to_send = get_u16be(&m_sic1_reg[0x3a]);
-			m_transfer_timer->adjust(TRANSFER_PERIOD, 0, TRANSFER_PERIOD);
+			m_sent = 0;
+			// 16 bytes a tick
+			attotime const period = attotime::from_nsec(BIT(m_sic1_reg[0x19], 2) ? 16 * 240 : 16 * 480);
+			m_transfer_timer->adjust(period, 0, period);
 		}
 		if (BIT(data, 0))
 		{
@@ -772,6 +784,7 @@ void n5xx_state::dsp_reset()
 	m_unit_w = UNIT_NONE;
 	m_unit_t = 0x1ff;
 	m_waiting = 0;
+	m_sent = 0;
 	m_transfer_timer->adjust(attotime::never);
 	unit_w(0x80, UNIT_NONE);
 	unit_w(0x82, UNIT_NONE);
@@ -837,6 +850,8 @@ void n5xx_state::buffer_sector()
 	uint8_t *const header = &m_dram[0x7e000 + unit * 0x20];
 	std::fill_n(header, 0x20, 0);
 	put_u32be(&header[0], id);
+	put_u16be(&header[4], sector_iec(id));
+	put_u32be(&header[0x10], sector_edc(header, &m_dram[unit * 0x800]));
 	unit_w(0x80, unit);
 	m_unit_w = next_unit(unit);
 
@@ -880,31 +895,105 @@ void n5xx_state::track_jump(int tracks)
 
 // While the disc turns under a focused, tracking pickup, a sector passes
 // every 1/676s (a DVD at 1x)
-// Setting 12 bit 6 sends descrambled sectors to the NUON from the unit in
-// 34/35, as many as 3a/3b says (ffff for no end), each with its ID in 64-67
-// and its unit in 84/85.  4a bit 5 marks the start of each, bit 4 the end of
-// the last, and bit 2 says the buffer has run dry.
-// TODO: the data goes nowhere yet: it should reach the NUON's coded data interface
+// Setting 12 bit 6 sends descrambled sectors to the NUON's coded data
+// interface from the unit in 34/35, as many as 3a/3b says (ffff for no
+// end): with 19 bit 0 set, all 2064 bytes (the ID, IEC and CPR_MAI, the data
+// and the EDC), otherwise the 2048 bytes of data.  A byte goes every 240ns
+// (19 bit 2) or 480ns while the NUON asks for them (DATREQ), with TOS on the
+// first.  4a bit 5 marks the start of each sector, with its ID in 64-67 and
+// its unit in 84/85; bit 4 the end of the last; bit 2 says the buffer has
+// run dry.
 TIMER_CALLBACK_MEMBER(n5xx_state::transfer_tick)
 {
-	if (!m_waiting || !unit_valid(m_unit_t))
+	if (!m_sent)
 	{
-		m_dsp_irq[0] |= 0x04;
+		if (!m_waiting || !unit_valid(m_unit_t))
+		{
+			m_dsp_irq[0] |= 0x04;
+			update_dsp_irq();
+			return;
+		}
+
+		uint8_t const *const header = &m_dram[0x7e000 + m_unit_t * 0x20];
+		uint8_t const *const data = &m_dram[m_unit_t * 0x800];
+		if (BIT(m_sic1_reg[0x19], 0))
+		{
+			std::copy_n(header, 12, &m_sending[0]);
+			std::copy_n(data, 0x800, &m_sending[12]);
+			std::copy_n(&header[0x10], 4, &m_sending[12 + 0x800]);
+			m_sending_size = 12 + 0x800 + 4;
+		}
+		else
+		{
+			std::copy_n(data, 0x800, &m_sending[0]);
+			m_sending_size = 0x800;
+		}
+		std::copy_n(header, 4, &m_sic1_reg[0x64]);
+		unit_w(0x84, m_unit_t);
+		m_dsp_irq[0] |= 0x20;
 		update_dsp_irq();
-		return;
 	}
 
-	std::copy_n(&m_dram[0x7e000 + m_unit_t * 0x20], 4, &m_sic1_reg[0x64]);
-	unit_w(0x84, m_unit_t);
+	if (!m_nuon->cdi_request())
+		return;
+	m_nuon->cdi_write(&m_sending[m_sent], 16, !m_sent);
+	m_sent += 16;
+	if (m_sent < m_sending_size)
+		return;
+
+	m_sent = 0;
 	m_unit_t = next_unit(m_unit_t);
 	m_waiting--;
-	m_dsp_irq[0] |= 0x20;
 	if (m_to_send != 0xffff && !--m_to_send)
 	{
 		m_dsp_irq[0] |= 0x10;
 		m_transfer_timer->adjust(attotime::never);
+		update_dsp_irq();
 	}
-	update_dsp_irq();
+}
+
+// A sector header's IEC: two Reed-Solomon parity bytes over its ID, in
+// GF(2^8) with x^8+x^4+x^3+x^2+1 and the generator (x+1)(x+a)
+uint16_t n5xx_state::sector_iec(uint32_t id)
+{
+	auto const mul = [] (uint8_t a, uint8_t b)
+	{
+		uint8_t p = 0;
+		for (; b; b >>= 1)
+		{
+			if (b & 1)
+				p ^= a;
+			a = (a << 1) ^ ((a & 0x80) ? 0x1d : 0);
+		}
+		return p;
+	};
+	uint8_t r0 = 0, r1 = 0; // the remainder's x^1 and x^0 terms
+	for (int i = 3; i >= 0; i--)
+	{
+		uint8_t const f = BIT(id, 8 * i, 8) ^ r0;
+		r0 = r1 ^ mul(f, 3); // 1 + a
+		r1 = mul(f, 2);      // a
+	}
+	return r0 << 8 | r1;
+}
+
+// A sector's EDC: a CRC over its header and data, x^32+x^31+x^4+1
+uint32_t n5xx_state::sector_edc(uint8_t const *header, uint8_t const *data)
+{
+	uint32_t crc = 0;
+	auto const add = [&crc] (uint8_t byte)
+	{
+		for (int b = 7; b >= 0; b--)
+		{
+			bool const top = BIT(crc, 31) ^ BIT(byte, b);
+			crc = (crc << 1) ^ (top ? 0x80000011 : 0);
+		}
+	};
+	for (int i = 0; i < 12; i++)
+		add(header[i]);
+	for (int i = 0; i < 0x800; i++)
+		add(data[i]);
+	return crc;
 }
 
 TIMER_CALLBACK_MEMBER(n5xx_state::sector_tick)
