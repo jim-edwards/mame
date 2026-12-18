@@ -246,7 +246,7 @@ Other NUON connections
     (REQUEST) and CVENAB (DACK).
   - The controller ports (CP_CLK, CP_DOUT1/2, CP_DIN1/2) go through a 74HC244 (JIC2), enabled by CP_ENA_B.
   - The audio interface drives SDAT0-2, SBCLK, SWCLK and SPDIF to the AK4382A and the digital outputs. The PLL1700
-    (NIC13) makes the audio master clock.
+    (NIC13) makes the audio master clock, and the HAL sets its sample rate over GPIO 12-14 (MD, MC, ML).
   - GPIO 0 and 1 come from Sally's GP_IO0/1.
 
 Sally (NIC7)
@@ -293,7 +293,8 @@ Emulation status of the other chips
                     The screen uses CCIR 601 NTSC timing (13.5MHz, 858 x 525, 720 x 480 visible), as the XAA unit is NTSC.
   AK4382A           Not emulated. A stereo I2S DAC fed by the NUON's audio interface, hence the stereo speakers. The front
                     controller sets it up over its 3-wire interface (CS1, CCLK, CDTI) and drives its mute and reset.
-  PLL1700E (NIC13)  Not emulated. Makes the audio clocks from the 27MHz the NUON outputs on X_VCLK.
+  PLL1700E (NIC13)  Its mode register, as far as the sample rate: the NUON's audio clock is its 256fs output. It
+                    makes the audio clocks from the 27MHz the NUON outputs on X_VCLK.
   MM1540A           Analogue video output driver; nothing to emulate.
   TMP91C219F        TMP91C219, running the MIC2 program. Sally passes its messages.
   uPD78F0233        The schematic calls it a uPD780232. Stood in for by the uPD78053; its internal flash is not dumped.
@@ -350,6 +351,15 @@ private:
 	required_device<i2c_24c02_device> m_eeprom;
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
+
+	// the PLL1700's three-wire interface, on the NUON's GPIO pins
+	void pll_md_w(int state) { m_pll_md = state; }
+	void pll_mc_w(int state);
+	void pll_ml_w(int state);
+	void pll_set_rate();
+	uint8_t m_pll_md = 0, m_pll_mc = 0, m_pll_ml = 0;
+	uint16_t m_pll_shift = 0;
+	uint16_t m_pll_mode = 0;
 
 	// where a quickloaded program goes in Main Bus SDRAM, and the loader
 	static constexpr u32 QUICKLOAD_BASE = 0x40400000, QUICKLOAD_LOADER = QUICKLOAD_BASE - 0x100;
@@ -416,6 +426,7 @@ private:
 	void nuon_other_map(address_map &map) ATTR_COLD;
 
 	virtual void machine_start() override ATTR_COLD;
+	virtual void machine_reset() override ATTR_COLD;
 
 	uint8_t m_sic1_index = 0;
 	uint8_t m_sic1_byte = 0;         // which byte of a long register is next
@@ -486,6 +497,11 @@ void n5xx_state::machine_start()
 	save_item(NAME(m_sic1_reg));
 	save_item(NAME(m_dsp_irq));
 	save_item(NAME(m_psn));
+	save_item(NAME(m_pll_md));
+	save_item(NAME(m_pll_mc));
+	save_item(NAME(m_pll_ml));
+	save_item(NAME(m_pll_shift));
+	save_item(NAME(m_pll_mode));
 	m_dram = std::make_unique<uint8_t[]>(DRAM_SIZE);
 	save_pointer(NAME(m_dram), DRAM_SIZE);
 	save_item(NAME(m_dram_waddr));
@@ -1286,6 +1302,46 @@ void n5xx_state::sally_send()
 	}
 }
 
+void n5xx_state::machine_reset()
+{
+	// its mode register at power on: all outputs on, 48kHz
+	m_pll_mode = 0x73f0;
+	pll_set_rate();
+}
+
+// The PLL1700 takes 16-bit words MSB first on MC's rising edge and latches
+// one on ML's.  The mode register (top six bits 011100) picks the sample
+// rate: bits 1-0 48, 44.1 or 32kHz, bits 3-2 standard or double.  The
+// HAL sets 48kHz at start-up, and the BIOS 32kHz for a game.
+void n5xx_state::pll_mc_w(int state)
+{
+	if (state && !m_pll_mc)
+		m_pll_shift = (m_pll_shift << 1) | m_pll_md;
+	m_pll_mc = state;
+}
+
+void n5xx_state::pll_ml_w(int state)
+{
+	if (state && !m_pll_ml && (m_pll_shift & 0xfc00) == 0x7000)
+	{
+		m_pll_mode = m_pll_shift;
+		pll_set_rate();
+	}
+	m_pll_ml = state;
+}
+
+// the NUON's audio clock is the 256fs output, SCKO2
+void n5xx_state::pll_set_rate()
+{
+	static constexpr uint32_t RATE[4] = { 48000, 44100, 32000, 0 };
+	uint32_t rate = RATE[BIT(m_pll_mode, 0, 2)];
+	if (BIT(m_pll_mode, 2, 2) == 1)
+		rate *= 2;
+	else if (BIT(m_pll_mode, 2, 2))
+		rate = 0;
+	m_nuon->set_audio_clock(BIT(m_pll_mode, 5) ? rate * 256 : 0);
+}
+
 TIMER_CALLBACK_MEMBER(n5xx_state::sally_panel_done)
 {
 	m_sally_status |= 0x04;
@@ -1411,6 +1467,13 @@ void n5xx_state::n501(machine_config &config)
 	SPEAKER(config, "speaker", 2).front();
 
 	// AK4382A, fed over I2S by the NUON's audio interface
+	m_nuon->add_route(0, "speaker", 1.0, 0);
+	m_nuon->add_route(1, "speaker", 1.0, 1);
+
+	// PLL1700E, in software mode
+	m_nuon->gpio_out<12>().set(FUNC(n5xx_state::pll_md_w));
+	m_nuon->gpio_out<13>().set(FUNC(n5xx_state::pll_mc_w));
+	m_nuon->gpio_out<14>().set(FUNC(n5xx_state::pll_ml_w));
 
 	SOFTWARE_LIST(config, "dvd_list").set_original("nuon");
 
@@ -1451,5 +1514,5 @@ ROM_END
 } // anonymous namespace
 
 
-SYST( 2001, n501, 0, 0, n501, n501, n5xx_state, empty_init, "Samsung", "Samsung NUON Enhanced DVD Player / DVD-N501", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
-SYST( 2001, n501u, n501, 0, n501, n501, n5xx_state, empty_init, "Samsung", "Samsung NUON Enhanced DVD Player / DVD-N501 (BIOS 1.3.52)", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
+SYST( 2001, n501, 0, 0, n501, n501, n5xx_state, empty_init, "Samsung", "Samsung NUON Enhanced DVD Player / DVD-N501", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING )
+SYST( 2001, n501u, n501, 0, n501, n501, n5xx_state, empty_init, "Samsung", "Samsung NUON Enhanced DVD Player / DVD-N501 (BIOS 1.3.52)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING )
