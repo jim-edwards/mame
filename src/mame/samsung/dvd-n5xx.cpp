@@ -280,13 +280,15 @@ Reset
 The front controller
   The uPD78F0233 (FIC1) reads the front panel buttons and the remote's receiver, drives the display, and talks to
   the NUON through Sally. Its program is not dumped. What it sends, as the HAL takes it: a command byte and a data
-  byte; commands 0-2 carry remote codes, which the HAL turns into the player's key numbers with a table. MAME sends
-  the remote's keys that way (the REMOTE inputs), each as command 0, again after half a second
-  and then every 108ms while held.
+  byte; commands 0-2 carry remote codes, which the HAL turns into the player's key numbers with a table. The front
+  panel's buttons send the same codes as the remote's keys (skip back 11, skip forward 12, read on an N501), and
+  Screen Fit, which only the panel has, sends 3F. MAME sends the keys that way (the REMOTE inputs), each as command
+  0, again after half a second and then every 108ms while held.
 
 Not known yet
   - The rest of the front controller's messages: the commands the HAL sends it (00, 03-06, 08, 09, 0D at start-up),
-    which drive the display, and its own commands 1-4; the codes of the front panel's buttons.
+    which drive the display, and its own commands 1-4; the front panel's Play and Stop codes (taken to be the
+    remote's), and 3B, which it sends at power-on and as a disc loads.
   - What most of the S5L1454's servo commands do. Its data processor's registers follow Samsung's datasheet; see
     sic1_data_r.
   - The NUON's instruction ROM (its boot loader) and MPE 0's 16KB data ROM are not dumped.
@@ -1525,6 +1527,7 @@ static INPUT_PORTS_START( n501 )
 	PORT_BIT( 0x00000200, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Zoom")
 	PORT_BIT( 0x00010000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Display")
 	PORT_BIT( 0x00020000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote NUON")
+	PORT_BIT( 0x80000000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Screen Fit") // on the front panel
 INPUT_PORTS_END
 
 
