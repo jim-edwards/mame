@@ -9,6 +9,9 @@
     address in MPE memory: the requesting MPE's own unless the REMOTE flag
     says it is a bus address.  DUP repeats the first long; DIRECT carries
     that long in the command.
+    A write can be sparse: each long goes to every second, fourth or
+    eighth long, or each half of it to every second, fourth or eighth
+    halfword (the HAL writes eight interleaved runs this way at start-up).
 
     On an N501 a transfer to or from a part of an MPE's local window with
     nothing fitted writes nothing.
@@ -53,7 +56,8 @@
     - contention from video and the other units on the buses
     - pixel transfer timing: costed as a linear one moving as many longs
       as the pixels fill in MPE memory, unmeasured
-    - the sparse and byte/word linear modes, and chaining
+    - linear reads in the sparse modes, the byte and word mode, and
+      chaining
     - the triple and double buffer types
 */
 
@@ -218,10 +222,40 @@ u32 nuon_aries2_device::dma_linear(u8 mpe, bool other_bus, const u32 *cmd)
 	bool const direct = flags & DMA_DIRECT;
 	bool const dup = direct || (flags & DMA_DUP);
 
-	if (BIT(flags, 0, 5))
+	// the mode's low three bits spread a write: every second, fourth or
+	// eighth long of the bus side, or with bit 0, each long's two halves
+	// to every second, fourth or eighth halfword from a halfword boundary
+	u32 const mode = BIT(flags, 0, 5);
+	if (mode && (read || mode == 1 || mode > 7))
 	{
-		LOGDMA("MPE %d: linear DMA mode %02x not emulated\n", mpe, BIT(flags, 0, 5));
+		LOGDMA("MPE %d: linear DMA mode %02x%s not emulated\n", mpe, mode, read ? " (read)" : "");
 		return 0;
+	}
+	if (mode)
+	{
+		bool const halves = BIT(mode, 0);
+		u32 const stride = 1U << BIT(mode, 1, 2);
+		u32 const internal = dma_internal(mpe, flags, cmd[2] & ~3U);
+		u32 const first = direct ? cmd[2] : bus.read_dword(internal);
+		u32 const to = halves ? cmd[1] & ~1U : base;
+		for (u32 i = 0; i < longs; i++)
+		{
+			u32 const data = dup ? first : bus.read_dword(internal + i * 4);
+			if (!halves)
+			{
+				u32 const dst = to + i * stride * 4;
+				if (dma_fits(dst))
+					bus.write_dword(dst, data);
+				continue;
+			}
+			for (u32 h = 0; h < 2; h++)
+			{
+				u32 const dst = to + (i * 2 + h) * stride * 2;
+				if (dma_fits(dst))
+					bus.write_word(dst, h ? u16(data) : u16(data >> 16));
+			}
+		}
+		return longs;
 	}
 	if (direct)
 	{
