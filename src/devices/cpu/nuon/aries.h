@@ -16,7 +16,7 @@
 
 class screen_device;
 
-class nuon_aries2_device : public device_t, public device_memory_interface
+class nuon_aries2_device : public device_t, public device_memory_interface, public device_sound_interface
 {
 public:
 	// the two buses the MPEs reach by DMA
@@ -53,6 +53,13 @@ public:
 	auto spb_sda() { return m_spb_sda.bind(); }
 	auto spb_sda_in() { return m_spb_sda_in.bind(); }
 
+	// general purpose IO pins 0-15, as software drives them
+	template <unsigned N> auto gpio_out() { return m_gpio_out[N].bind(); }
+
+	// the audio output (ariesaudio.cpp): the audio master clock (X_aclk),
+	// in Hz; outputs 0 and 1 are the main left and right channels
+	void set_audio_clock(u32 clock);
+
 protected:
 	// device_t implementation
 	virtual void device_start() override ATTR_COLD;
@@ -62,6 +69,9 @@ protected:
 
 	// device_memory_interface implementation
 	virtual space_config_vector memory_space_config() const override;
+
+	// device_sound_interface implementation
+	virtual void sound_stream_update(sound_stream &stream) override;
 
 private:
 	void main_bus_map(address_map &map) ATTR_COLD;
@@ -138,6 +148,25 @@ private:
 	bool spb_send(u8 data);
 	u8 spb_receive(bool ack);
 
+	// the audio output unit (67)
+	void audio_start();
+	void audio_reset();
+	u32 audio_read(u32 reg);
+	void audio_write(u32 reg, u32 data);
+	u32 audio_rate();
+	void audio_set_rate();
+	unsigned audio_frame(unsigned &value) const;
+	u32 audio_buffer_size() const;
+	bool audio_running();
+	void audio_schedule();
+	TIMER_CALLBACK_MEMBER(audio_boundary);
+	u32 &audio(u32 reg) { return m_io[2][reg & (IO_REGS - 1)]; }
+	u32 audio(u32 reg) const { return m_io[2][reg & (IO_REGS - 1)]; }
+
+	// general purpose IO pins 0-15 (gpioCtrl0-1, gpioAt0-1)
+	void gpio_write(int group, u32 data, bool atomic);
+	u32 gpio_read(int group);
+
 	// the miscellaneous IO unit (69) and its system timers
 	u32 &misc(u32 reg) { return m_io[4][reg & (IO_REGS - 1)]; }
 	TIMER_CALLBACK_MEMBER(system_timer);
@@ -198,6 +227,14 @@ private:
 	u32 m_spb_slave_status;
 	u8 m_spb_bytes;                // the bytes of the command under way
 	attotime m_spb_bit_time;
+
+	devcb_write_line::array<16> m_gpio_out;
+
+	sound_stream *m_audio_stream;
+	emu_timer *m_audio_timer;
+	u32 m_audio_pointer;           // the next fetch, from the base
+	bool m_audio_wrap_next;        // the next boundary is the end, not half way
+	u32 m_audio_clock;
 };
 
 DECLARE_DEVICE_TYPE(NUON_ARIES2, nuon_aries2_device)
