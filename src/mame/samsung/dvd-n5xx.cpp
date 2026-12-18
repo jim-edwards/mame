@@ -277,8 +277,16 @@ Host CPU (TMP91C219F) memory map
 Reset
   The front controller drives MRST (P35), which resets the TMP91C219F and Sally and goes to the NUON's reset logic.
 
+The front controller
+  The uPD78F0233 (FIC1) reads the front panel buttons and the remote's receiver, drives the display, and talks to
+  the NUON through Sally. Its program is not dumped. What it sends, as the HAL takes it: a command byte and a data
+  byte; commands 0-2 carry remote codes, which the HAL turns into the player's key numbers with a table. MAME sends
+  the remote's keys that way (the REMOTE inputs), each as command 0, again after half a second
+  and then every 108ms while held.
+
 Not known yet
-  - The front controller's side of Sally, and its messages.
+  - The rest of the front controller's messages: the commands the HAL sends it (00, 03-06, 08, 09, 0D at start-up),
+    which drive the display, and its own commands 1-4; the codes of the front panel's buttons.
   - What most of the S5L1454's servo commands do. Its data processor's registers follow Samsung's datasheet; see
     sic1_data_r.
   - The NUON's instruction ROM (its boot loader) and MPE 0's 16KB data ROM are not dumped.
@@ -298,7 +306,8 @@ Emulation status of the other chips
   MM1540A           Analogue video output driver; nothing to emulate.
   TMP91C219F        TMP91C219, running the MIC2 program. Sally passes its messages.
   uPD78F0233        The schematic calls it a uPD780232. Stood in for by the uPD78053; its internal flash is not dumped.
-  KS999F (NIC7)     Partly: the host link, and messages to the front controller complete. See sally_r.
+  KS999F (NIC7)     Partly: the host link; messages to the front controller complete, and the remote's keys
+                    come back from it. See sally_r.
   S5L1454A (SIC1)   Partly: a model of what its servo reports back, enough for the MIC2 program's start-up
                     and calibration, with the tray, the sled and the RF amplifier's trims; and of its data
                     processor's buffer, filled from a DVD image (CHD), and the sectors it sends the NUON.
@@ -323,6 +332,8 @@ Emulation status of the other chips
 
 #include "multibyte.h"
 
+#include <bit>
+
 #define VERBOSE (0)
 #include "logmacro.h"
 
@@ -338,7 +349,8 @@ public:
 		m_nuon(*this, "nuon"),
 		m_ctrl(*this, "ctrl%u", 1U),
 		m_disc(*this, "disc"),
-		m_eeprom(*this, "ks24c021")
+		m_eeprom(*this, "ks24c021"),
+		m_remote(*this, "REMOTE%u", 0U)
 	{ }
 
 	void n501(machine_config &config);
@@ -421,6 +433,16 @@ private:
 	TIMER_CALLBACK_MEMBER(sally_panel_done);
 	emu_timer *m_sally_panel_timer = nullptr;
 
+	// the remote, as the front controller passes its keys on
+	TIMER_CALLBACK_MEMBER(remote_poll);
+	void panel_deliver();
+	emu_timer *m_remote_timer = nullptr;
+	required_ioport_array<2> m_remote;
+	int m_remote_key = -1;      // the key held, by its code
+	uint8_t m_remote_repeat = 0; // polls until it is sent again
+	uint8_t m_panel_queue[8]{}; // codes waiting for the HAL to take them
+	uint8_t m_panel_count = 0;
+
 	void main_map(address_map &map) ATTR_COLD;
 	void nuon_main_map(address_map &map) ATTR_COLD;
 	void nuon_other_map(address_map &map) ATTR_COLD;
@@ -457,6 +479,12 @@ private:
 	uint16_t m_sending_size = 0;
 	uint16_t m_sent = 0;        // how much of it has gone
 
+	// the remote's keys are looked at every 12ms; a key held is sent again
+	// after half a second, then every 108ms as an NEC-format remote repeats
+	// (the player takes each one as a press; how the front controller
+	// spaces them is a guess)
+	static constexpr attotime REMOTE_POLL = attotime::from_msec(12);
+	static constexpr uint8_t REMOTE_DELAY = 42, REMOTE_REPEAT = 9;
 	static constexpr int TRAY_TRAVEL = 100; // ticks of 10ms
 	static constexpr int SLED_TRAVEL = 300;
 	// FG periods in the middle of the windows the program wants at the inner
@@ -488,6 +516,12 @@ void n5xx_state::machine_start()
 {
 	m_quickload_timer = timer_alloc(FUNC(n5xx_state::quickload_start), this);
 	m_sally_panel_timer = timer_alloc(FUNC(n5xx_state::sally_panel_done), this);
+	m_remote_timer = timer_alloc(FUNC(n5xx_state::remote_poll), this);
+	m_remote_timer->adjust(REMOTE_POLL, 0, REMOTE_POLL);
+	save_item(NAME(m_remote_key));
+	save_item(NAME(m_remote_repeat));
+	save_item(NAME(m_panel_queue));
+	save_item(NAME(m_panel_count));
 	m_sic1_ram = std::make_unique<uint16_t[]>(0x10000);
 	m_deck_timer = timer_alloc(FUNC(n5xx_state::deck_tick), this);
 	m_deck_timer->adjust(attotime::from_msec(10), 0, attotime::from_msec(10));
@@ -1249,7 +1283,8 @@ TIMER_CALLBACK_MEMBER(n5xx_state::deck_tick)
 // A message goes when register 4 is written.  To the host, Sally pulses RRQ0
 // and the TMP91C219 clocks the bytes in itself; the host raises SRQ0 when it
 // has an answer, Sally pulses RRQ0 again, and the host clocks the answer out.
-// TODO: messages to the front controller only go; its program is not dumped
+// TODO: messages to the front controller only go, and only the remote's keys
+// come back; its program is not dumped
 uint32_t n5xx_state::sally_r(offs_t offset, uint32_t mem_mask)
 {
 	unsigned const reg = BIT(offset, 0, 5);
@@ -1278,6 +1313,7 @@ void n5xx_state::sally_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 			m_sally_panel_timer->adjust(attotime::never);
 		}
 		m_sally_status &= ~(value & 0x0f);
+		panel_deliver();
 	}
 	else if (reg < std::size(m_sally_out))
 	{
@@ -1347,6 +1383,48 @@ TIMER_CALLBACK_MEMBER(n5xx_state::sally_panel_done)
 	m_sally_status |= 0x04;
 }
 
+// A message from the front controller: its command in register 6 and a
+// byte in register 5, with status bit 3 set until the HAL clears it.  The
+// HAL's remote driver queues commands 0-2 with their byte as remote codes
+// and turns a code into the player's key number with a table (80777C7C in
+// HAL 1.3.52); commands 3 and 4 it keeps, for what is not known.  Each key
+// held goes as command 0, again and again; the HAL makes up the release
+// when they stop coming.
+void n5xx_state::panel_deliver()
+{
+	if (!m_panel_count || BIT(m_sally_status, 3))
+		return;
+	m_sally_in[6] = 0x00;
+	m_sally_in[5] = m_panel_queue[0];
+	std::copy(&m_panel_queue[1], &m_panel_queue[m_panel_count], &m_panel_queue[0]);
+	m_panel_count--;
+	m_sally_status |= 0x08;
+}
+
+TIMER_CALLBACK_MEMBER(n5xx_state::remote_poll)
+{
+	// the lowest numbered key held
+	int key = -1;
+	for (int port = 0; port < 2 && key < 0; port++)
+	{
+		uint32_t const held = m_remote[port]->read();
+		if (held)
+			key = port * 32 + std::countr_zero(held);
+	}
+	if (key < 0)
+	{
+		m_remote_key = -1;
+		return;
+	}
+	if (key == m_remote_key && --m_remote_repeat)
+		return;
+	m_remote_repeat = key == m_remote_key ? REMOTE_REPEAT : REMOTE_DELAY;
+	m_remote_key = key;
+	if (m_panel_count < std::size(m_panel_queue))
+		m_panel_queue[m_panel_count++] = key;
+	panel_deliver();
+}
+
 // the host's SRQ0: it has an answer to send
 void n5xx_state::sally_host_port7_w(uint8_t data)
 {
@@ -1402,16 +1480,49 @@ void n5xx_state::nuon_other_map(address_map &map)
 }
 
 
+// The remote's keys, each at the bit of the code the front controller
+// sends for it.  The codes are the HAL's: its table turns them into the
+// player's key numbers, which the BIOS's own tables name.  The codes the
+// table has no key number for, and those whose keys are not known, are
+// left out.
 static INPUT_PORTS_START( n501 )
-	PORT_START("IN0")
-	PORT_BIT( 0x01, IP_ACTIVE_LOW, IPT_UNKNOWN )
-	PORT_BIT( 0x02, IP_ACTIVE_LOW, IPT_UNKNOWN )
-	PORT_BIT( 0x04, IP_ACTIVE_LOW, IPT_UNKNOWN )
-	PORT_BIT( 0x08, IP_ACTIVE_LOW, IPT_UNKNOWN )
-	PORT_BIT( 0x10, IP_ACTIVE_LOW, IPT_UNKNOWN )
-	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_UNKNOWN )
-	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_UNKNOWN )
-	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_UNKNOWN )
+	PORT_START("REMOTE0")
+	PORT_BIT( 0x00000001, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote 0") PORT_CODE(KEYCODE_0_PAD)
+	PORT_BIT( 0x00000002, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote 1") PORT_CODE(KEYCODE_1_PAD)
+	PORT_BIT( 0x00000004, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote 2") PORT_CODE(KEYCODE_2_PAD)
+	PORT_BIT( 0x00000008, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote 3") PORT_CODE(KEYCODE_3_PAD)
+	PORT_BIT( 0x00000010, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote 4") PORT_CODE(KEYCODE_4_PAD)
+	PORT_BIT( 0x00000020, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote 5") PORT_CODE(KEYCODE_5_PAD)
+	PORT_BIT( 0x00000040, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote 6") PORT_CODE(KEYCODE_6_PAD)
+	PORT_BIT( 0x00000080, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote 7") PORT_CODE(KEYCODE_7_PAD)
+	PORT_BIT( 0x00000100, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote 8") PORT_CODE(KEYCODE_8_PAD)
+	PORT_BIT( 0x00000200, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote 9") PORT_CODE(KEYCODE_9_PAD)
+	PORT_BIT( 0x00000400, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Power")
+	PORT_BIT( 0x00001000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Open/Close")
+	PORT_BIT( 0x00004000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Stop")
+	PORT_BIT( 0x00008000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Play")
+	PORT_BIT( 0x00020000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Skip Back")
+	PORT_BIT( 0x00040000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Skip Forward")
+	PORT_BIT( 0x00080000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Fast Forward")
+	PORT_BIT( 0x00100000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Fast Reverse")
+	PORT_BIT( 0x00400000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Up")
+	PORT_BIT( 0x00800000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Down")
+	PORT_BIT( 0x01000000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Left")
+	PORT_BIT( 0x02000000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Right")
+	PORT_BIT( 0x04000000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Enter") PORT_CODE(KEYCODE_ENTER_PAD)
+	PORT_BIT( 0x08000000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Clear")
+	PORT_BIT( 0x10000000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Return")
+	PORT_BIT( 0x20000000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Setup")
+	PORT_BIT( 0x40000000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Title Menu")
+	PORT_BIT( 0x80000000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Disc Menu")
+
+	PORT_START("REMOTE1")
+	PORT_BIT( 0x00000001, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Angle")
+	PORT_BIT( 0x00000002, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Subtitle")
+	PORT_BIT( 0x00000004, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Audio")
+	PORT_BIT( 0x00000200, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Zoom")
+	PORT_BIT( 0x00010000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote Display")
+	PORT_BIT( 0x00020000, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Remote NUON")
 INPUT_PORTS_END
 
 
