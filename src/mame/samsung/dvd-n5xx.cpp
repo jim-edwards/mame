@@ -379,6 +379,7 @@ private:
 	uint32_t sector_id(uint32_t psn) const;
 	void read_sector(uint32_t psn, uint8_t *data);
 	void buffer_sector();
+	uint16_t waiting() const;
 	static uint16_t sector_iec(uint32_t id);
 	static uint32_t sector_edc(uint8_t const *header, uint8_t const *data);
 	TIMER_CALLBACK_MEMBER(transfer_tick);
@@ -439,7 +440,7 @@ private:
 	uint16_t m_unit_w = UNIT_NONE; // where the next sector off the disc goes
 	bool m_buffering = false;
 	uint16_t m_unit_t = 0x1ff;  // the next sector to go to the NUON
-	uint16_t m_waiting = 0;     // sectors descrambled and not yet sent
+	uint16_t m_unit_next = UNIT_NONE; // the first sector neither sent nor passed over
 	uint16_t m_to_send = 0;     // sectors left to send (3a/3b)
 	uint8_t m_sending[12 + 0x800 + 4]; // the sector going out
 	uint16_t m_sending_size = 0;
@@ -492,7 +493,7 @@ void n5xx_state::machine_start()
 	save_item(NAME(m_unit_w));
 	save_item(NAME(m_buffering));
 	save_item(NAME(m_unit_t));
-	save_item(NAME(m_waiting));
+	save_item(NAME(m_unit_next));
 	save_item(NAME(m_to_send));
 	save_item(NAME(m_sending));
 	save_item(NAME(m_sending_size));
@@ -685,8 +686,8 @@ uint8_t n5xx_state::sic1_data_r(uint8_t reg)
 			m_dram_raddr = (m_dram_raddr + 1) & 0x1fffff;
 		return data;
 	}
-	case 0x8a: return m_waiting >> 8;
-	case 0x8b: return m_waiting & 0xff;
+	case 0x8a: return waiting() >> 8;
+	case 0x8b: return waiting() & 0xff;
 	case 0x20: return BIT(m_dram_waddr, 16, 5);
 	case 0x21: return BIT(m_dram_waddr, 8, 8);
 	case 0x22: return BIT(m_dram_waddr, 0, 8);
@@ -728,7 +729,7 @@ void n5xx_state::sic1_data_w(uint8_t reg, uint8_t data)
 		// bit 6 starts a transfer, which goes on after it is cleared
 		if (BIT(data, 6) && m_transfer_timer->expire().is_never())
 		{
-			m_unit_t = unit_r(0x34);
+			m_unit_t = m_unit_next = unit_r(0x34);
 			m_to_send = get_u16be(&m_sic1_reg[0x3a]);
 			m_sent = 0;
 			// 16 bytes a tick
@@ -771,7 +772,7 @@ void n5xx_state::sic1_data_w(uint8_t reg, uint8_t data)
 	case 0x42:
 	case 0x43:
 		unit_w(0x88, UNIT_NONE);
-		m_waiting = 0;
+		m_unit_next = unit_r(0x42);
 		break;
 
 	case 0x70: m_dram_raddr = (m_dram_raddr & 0x0ffff) | (data & 0x1f) << 16; break;
@@ -786,7 +787,7 @@ void n5xx_state::dsp_reset()
 	m_buffering = false;
 	m_unit_w = UNIT_NONE;
 	m_unit_t = 0x1ff;
-	m_waiting = 0;
+	m_unit_next = UNIT_NONE;
 	m_sent = 0;
 	m_transfer_timer->adjust(attotime::never);
 	unit_w(0x80, UNIT_NONE);
@@ -870,8 +871,6 @@ void n5xx_state::buffer_sector()
 			uint16_t const u = first + i;
 			uint8_t const *const d = &m_dram[u * 0x800];
 			unit_w(0x88, u);
-			if (m_waiting < 0xd0)
-				m_waiting++;
 			// a navigation pack: a system header, then the PCI packet (private
 			// stream 2, sub-stream 00)
 			if (get_u32be(&d[0x0e]) == 0x000001bb && get_u32be(&d[0x26]) == 0x000001bf && d[0x2c] == 0x00)
@@ -896,6 +895,18 @@ void n5xx_state::track_jump(int tracks)
 	LOG("track jump %d to sector %x\n", tracks, m_psn);
 }
 
+// 8a/8b: the sectors descrambled and not yet sent, from the first one not
+// sent (where descrambling or the latest transfer started, or after the
+// last one sent) to the last descrambled; sectors before a transfer's
+// start unit are passed over
+uint16_t n5xx_state::waiting() const
+{
+	uint16_t const end = unit_r(0x88);
+	if (!unit_valid(end) || !unit_valid(m_unit_next))
+		return 0;
+	return (end + 1 + 0xd0 - m_unit_next) % 0xd0;
+}
+
 // While the disc turns under a focused, tracking pickup, a sector passes
 // every 1/676s (a DVD at 1x)
 // Setting 12 bit 6 sends descrambled sectors to the NUON's coded data
@@ -910,7 +921,7 @@ TIMER_CALLBACK_MEMBER(n5xx_state::transfer_tick)
 {
 	if (!m_sent)
 	{
-		if (!m_waiting || !unit_valid(m_unit_t))
+		if (!waiting() || !unit_valid(m_unit_t))
 		{
 			m_dsp_irq[0] |= 0x04;
 			update_dsp_irq();
@@ -945,8 +956,7 @@ TIMER_CALLBACK_MEMBER(n5xx_state::transfer_tick)
 		return;
 
 	m_sent = 0;
-	m_unit_t = next_unit(m_unit_t);
-	m_waiting--;
+	m_unit_t = m_unit_next = next_unit(m_unit_t);
 	if (m_to_send != 0xffff && !--m_to_send)
 	{
 		m_dsp_irq[0] |= 0x10;
