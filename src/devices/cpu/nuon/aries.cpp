@@ -36,8 +36,7 @@
     - the Communication Bus units: video output (id 65) beyond its
       counters, video input (66), audio (67), debug (68), miscellaneous IO
       (69) beyond its timers, ROM bus (70), DMA controller (71), external
-      host (72), BDU (73) and serial peripheral bus (75); bus arbitration
-      and latency
+      host (72) and BDU (73); bus arbitration and latency
     - Main Bus and Other Bus DMA
     - what the Other Bus IO area holds
     - the boot: MPE 0 starts in its instruction ROM and the others halted
@@ -115,6 +114,9 @@ nuon_aries2_device::nuon_aries2_device(const machine_config &mconfig, const char
 	, m_mpe(*this, "mpe%u", 0U)
 	, m_ctrl_exchange(*this)
 	, m_ctrl_reset(*this)
+	, m_spb_scl(*this)
+	, m_spb_sda(*this)
+	, m_spb_sda_in(*this, 1)
 {
 }
 
@@ -179,6 +181,7 @@ void nuon_aries2_device::device_start()
 	m_ctrl_exchange.resolve();
 	m_ctrl_reset.resolve();
 	cdi_start();
+	spb_start();
 
 	m_ctrl_timer = timer_alloc(FUNC(nuon_aries2_device::ctrl_done), this);
 	m_ctrl_forward_timer = timer_alloc(FUNC(nuon_aries2_device::ctrl_forward), this);
@@ -216,6 +219,7 @@ void nuon_aries2_device::device_reset()
 	m_ctrl_busy = false;
 
 	cdi_reset();
+	spb_reset();
 }
 
 // MPE n's local memory, as the buses see it at 20000000 + n * 00800000
@@ -262,6 +266,8 @@ bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 inf
 	}
 	if (target == COMM_CODED_DATA)
 		return cdi_command(from, packet, info);
+	if (target == COMM_SERIAL_BUS)
+		return spb_command(from, packet, info);
 	if (target < COMM_VIDEO_OUT || target >= COMM_VIDEO_OUT + IO_UNITS)
 	{
 		LOGCOMM("%s: packet for unit %02x, which does not exist: %08x %08x %08x %08x\n", machine().describe_context(), target,

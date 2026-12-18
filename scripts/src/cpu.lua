@@ -3752,6 +3752,7 @@ if CPUS["NUON"] then
 		MAME_DIR .. "src/devices/cpu/nuon/ariescdi.cpp",
 		MAME_DIR .. "src/devices/cpu/nuon/ariesctrl.cpp",
 		MAME_DIR .. "src/devices/cpu/nuon/ariesdma.cpp",
+		MAME_DIR .. "src/devices/cpu/nuon/ariesspb.cpp",
 		MAME_DIR .. "src/devices/cpu/nuon/ariesvideo.cpp",
 		MAME_DIR .. "src/devices/cpu/nuon/nuon.cpp",
 		MAME_DIR .. "src/devices/cpu/nuon/nuon.h",
