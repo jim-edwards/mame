@@ -287,7 +287,8 @@ Not known yet
 Emulation status of the other chips
 -----------------------------------
 
-  KS24C021 (NIC5)   I2C_24C02, loaded with the dumped contents. Not connected until the NUON's GPIOs are emulated.
+  KS24C021 (NIC5)   I2C_24C02, loaded with the dumped contents, on the NUON's serial peripheral bus. It holds the
+                    player's settings (menu language, country and so on).
   SAA7128H (VIC1)   Not emulated. It turns the NUON's CCIR 656 output into analogue video and is set up over I2C.
                     The screen uses CCIR 601 NTSC timing (13.5MHz, 858 x 525, 720 x 480 visible), as the XAA unit is NTSC.
   AK4382A           Not emulated. A stereo I2S DAC fed by the NUON's audio interface, hence the stereo speakers. The front
@@ -335,7 +336,8 @@ public:
 		m_maincpu(*this, "maincpu"),
 		m_nuon(*this, "nuon"),
 		m_ctrl(*this, "ctrl%u", 1U),
-		m_disc(*this, "disc")
+		m_disc(*this, "disc"),
+		m_eeprom(*this, "ks24c021")
 	{ }
 
 	void n501(machine_config &config);
@@ -345,6 +347,7 @@ private:
 	required_device<nuon_aries2_device> m_nuon;
 	required_device_array<nuon_control_port_device, 2> m_ctrl;
 	required_device<cdrom_image_device> m_disc;
+	required_device<i2c_24c02_device> m_eeprom;
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
@@ -1380,7 +1383,10 @@ void n5xx_state::n501(machine_config &config)
 
 	UPD78053(config, "upd", 5_MHz_XTAL); // actually uPD78F0233
 
-	I2C_24C02(config, "ks24c021"); // TODO: connect to the NUON's GPIO 2 (SCL) and 3 (SDA)
+	I2C_24C02(config, m_eeprom); // on the NUON's serial peripheral bus
+	m_nuon->spb_scl().set(m_eeprom, FUNC(i2c_24c02_device::write_scl));
+	m_nuon->spb_sda().set(m_eeprom, FUNC(i2c_24c02_device::write_sda));
+	m_nuon->spb_sda_in().set(m_eeprom, FUNC(i2c_24c02_device::read_sda));
 
 	// MM1540A
 

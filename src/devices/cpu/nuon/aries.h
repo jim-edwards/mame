@@ -47,6 +47,12 @@ public:
 	bool cdi_request() const;
 	void cdi_write(const u8 *data, unsigned count, bool top);
 
+	// the serial peripheral bus (ariesspb.cpp): SCL (GPIO 2) and SDA
+	// (GPIO 3), open drain, and SDA as the bus holds it
+	auto spb_scl() { return m_spb_scl.bind(); }
+	auto spb_sda() { return m_spb_sda.bind(); }
+	auto spb_sda_in() { return m_spb_sda_in.bind(); }
+
 protected:
 	// device_t implementation
 	virtual void device_start() override ATTR_COLD;
@@ -120,6 +126,18 @@ private:
 	bool cdi_command(u8 from, const u32 *packet, u8 info);
 	TIMER_CALLBACK_MEMBER(cdi_send);
 
+	// the serial peripheral bus (75)
+	void spb_start();
+	void spb_reset();
+	bool spb_command(u8 from, const u32 *packet, u8 info);
+	void spb_transfer();
+	TIMER_CALLBACK_MEMBER(spb_done);
+	u32 spb_bytes_left();
+	void spb_start_condition();
+	void spb_stop_condition();
+	bool spb_send(u8 data);
+	u8 spb_receive(bool ack);
+
 	// the miscellaneous IO unit (69) and its system timers
 	u32 &misc(u32 reg) { return m_io[4][reg & (IO_REGS - 1)]; }
 	TIMER_CALLBACK_MEMBER(system_timer);
@@ -169,6 +187,17 @@ private:
 	u16 m_cdi_sector_pos;          // the byte of the sector coming in
 	u32 m_cdi_id;                  // the sector's ID, as it comes in
 	bool m_cdi_passing;            // whether the sector goes on to the MPE
+
+	devcb_write_line m_spb_scl;
+	devcb_write_line m_spb_sda;
+	devcb_read_line m_spb_sda_in;
+	emu_timer *m_spb_timer;
+	u32 m_spb_command[4];          // the master command, with the bytes received
+	u32 m_spb_status;              // spbMasterStatus, less the byte count
+	u32 m_spb_slave_tx;
+	u32 m_spb_slave_status;
+	u8 m_spb_bytes;                // the bytes of the command under way
+	attotime m_spb_bit_time;
 };
 
 DECLARE_DEVICE_TYPE(NUON_ARIES2, nuon_aries2_device)
