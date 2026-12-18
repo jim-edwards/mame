@@ -276,6 +276,16 @@ bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 inf
 		return cdi_command(from, packet, info);
 	if (target == COMM_SERIAL_BUS)
 		return spb_command(from, packet, info);
+	if (target == COMM_VIDEO_IN)
+	{
+		// the NUON kernel's start-up sends this unit a packet of zeros and
+		// throws away whatever is in its receive buffer a few ticks later;
+		// an answer arriving after that would wedge its next request, so
+		// the unit (unused on players) is taken to answer nothing
+		LOGCOMM("%s: packet for the video input unit: %08x %08x %08x %08x\n", machine().describe_context(),
+				packet[0], packet[1], packet[2], packet[3]);
+		return true;
+	}
 	if (target < COMM_VIDEO_OUT || target >= COMM_VIDEO_OUT + IO_UNITS)
 	{
 		LOGCOMM("%s: packet for unit %02x, which does not exist: %08x %08x %08x %08x\n", machine().describe_context(), target,
