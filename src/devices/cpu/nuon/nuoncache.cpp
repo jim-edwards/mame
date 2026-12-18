@@ -77,7 +77,7 @@ int nuon_mpe_device::dcache_find(u32 line, const cache_shape &c, u32 set)
 {
 	for (u32 w = 0; w < c.ways; w++)
 	{
-		u32 const tag = m_program.read_dword(0x20400000 + (w * c.sets + set) * 4);
+		u32 const tag = tag_at(m_dtags, w * c.sets + set);
 		if ((tag & TAG_VALID) && (tag & ~(c.block - 1)) == line)
 			return w;
 	}
@@ -217,7 +217,7 @@ u32 nuon_mpe_device::icache_locate(u32 addr)
 	u32 const index = (addr % c.way_size) / c.block;
 	u32 const tag_addr = 0x20480000 + index * 4;
 	u32 const data = 0x20300000 + (line % c.way_size);
-	u32 const tag = m_program.read_dword(tag_addr);
+	u32 const tag = tag_at(m_itags, index);
 	if (!(tag & TAG_VALID) || (tag & ~(c.block - 1)) != line)
 	{
 		// a line of the MPE's own memory (the BIOS runs code from data

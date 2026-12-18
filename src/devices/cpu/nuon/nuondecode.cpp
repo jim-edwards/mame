@@ -36,6 +36,67 @@ constexpr u32 abs_base(u32 sel)
 
 } // anonymous namespace
 
+// the instruction at pc.  Code is decoded once and kept until the memory it
+// came from is written.  Code outside the instruction ROM and RAM is in the
+// RAM by way of the instruction cache; it is kept, by where it sits in the
+// RAM, when it lies within one cache line, so that finding the line again
+// is all a later fetch needs.
+const nuon_mpe_device::instruction &nuon_mpe_device::fetch_instruction(offs_t pc)
+{
+	u32 local = pc;
+	u32 line_end = ~0U;
+	if (pc < IROM_BASE || pc >= IRAM_BASE + 0x100000)
+	{
+		cache_shape c;
+		if (!cache_shape_of(m_config[3], c))
+		{
+			decode(pc, m_uncached);
+			return m_uncached;
+		}
+		local = icache_locate(pc);
+		line_end = (local & ~(c.block - 1)) + c.block;
+	}
+
+	u32 const slot = decoded_slot(local);
+	if (slot == ~0U)
+	{
+		decode(pc, m_uncached);
+		return m_uncached;
+	}
+	instruction &insn = m_decoded[slot];
+	if (insn.length && local + insn.length <= line_end)
+		return insn;
+	decode(pc, m_uncached);
+	if (local + m_uncached.length <= line_end)
+	{
+		insn = m_uncached;
+		return insn;
+	}
+	return m_uncached;
+}
+
+// where the instruction decoded from a local address is kept, or ~0 when it
+// is not (outside the instruction ROM and RAM, or in the ROM's mirrors)
+u32 nuon_mpe_device::decoded_slot(u32 addr) const
+{
+	if (addr >= IRAM_BASE && addr < IRAM_BASE + m_iram_size)
+		return (m_irom_size + addr - IRAM_BASE) >> 1;
+	if (addr >= IROM_BASE && addr < IROM_BASE + m_irom_size)
+		return (addr - IROM_BASE) >> 1;
+	return ~0U;
+}
+
+// a long of instruction RAM was written: forget every instruction that can
+// include it
+void nuon_mpe_device::decoded_invalidate(u32 addr)
+{
+	u32 const offs = (addr & ~3U) - IRAM_BASE;
+	u32 const first = offs >= MAX_INSN_BYTES - 2 ? offs - (MAX_INSN_BYTES - 2) : 0;
+	u32 const last = std::min(offs + 2, m_iram_size - 2);
+	for (u32 a = first; a <= last; a += 2)
+		m_decoded[(m_irom_size + a) >> 1].length = 0;
+}
+
 u16 nuon_mpe_device::fetch16(offs_t pc)
 {
 	// code outside the instruction ROM and RAM comes through the

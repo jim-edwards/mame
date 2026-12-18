@@ -79,6 +79,7 @@ protected:
 	virtual void device_resolve_objects() override ATTR_COLD;
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
+	virtual void device_post_load() override ATTR_COLD;
 
 	// device_execute_interface implementation
 	virtual uint32_t execute_min_cycles() const noexcept override { return 1; }
@@ -228,6 +229,10 @@ private:
 	void raise_exception(u32 bits);
 
 	// decoding (nuondecode.cpp)
+	static constexpr u32 MAX_INSN_BYTES = 64; // eight packets, each up to 8 bytes with a prefix
+	const instruction &fetch_instruction(offs_t pc);
+	u32 decoded_slot(u32 addr) const;
+	void decoded_invalidate(u32 addr);
 	u16 fetch16(offs_t pc);
 	u32 decode(offs_t pc, instruction &insn);
 	void decode_packet16(u16 w, bool prefixed, u32 prefix, instruction &insn);
@@ -252,6 +257,8 @@ private:
 	bool cache_shape_of(u32 ctl, cache_shape &shape) const;
 	int dcache_find(u32 line, const cache_shape &c, u32 set);
 	void dcache_search_cost(int way, const cache_shape &c);
+	// a tag, or 0 past the end of the tag RAM (a cache shape bigger than it)
+	u32 tag_at(u32 const *tags, u32 index) const { return index < m_tag_size / 4 ? tags[index] : 0; }
 	bool icache_present() const;
 	u32 icache_locate(u32 addr);
 	u32 dcache_fill(u32 addr, const cache_shape &c);
@@ -324,6 +331,16 @@ private:
 	attotime m_comm_rx_at, m_comm_tx_until;   // when a packet arrives; when the one sent has gone
 	bool comm_rx_visible();
 	void dma_check();
+
+	// instructions decoded once, by halfword: the instruction ROM, then the
+	// instruction RAM; a length of 0 means not decoded yet
+	std::unique_ptr<instruction []> m_decoded;
+	instruction m_uncached;
+	memory_passthrough_handler m_iram_tap;
+
+	// the tag RAMs, for lookups
+	u32 const *m_dtags;
+	u32 const *m_itags;
 
 	std::vector<pending_write> m_writes;
 	u32 m_serial;

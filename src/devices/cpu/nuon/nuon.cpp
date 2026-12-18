@@ -174,6 +174,23 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_dc_store_bytes));
 	// TODO: the pending writes are not saved; a state saved between a load
 	// and the tick its result lands loses the result
+
+	m_dtags = m_tag_size ? static_cast<u32 const *>(space(AS_PROGRAM).get_read_ptr(0x20400000)) : nullptr;
+	m_itags = m_tag_size ? static_cast<u32 const *>(space(AS_PROGRAM).get_read_ptr(0x20480000)) : nullptr;
+
+	// decoded instructions; every write to the instruction RAM, from the
+	// MPE, DMA or the instruction cache, passes the tap
+	m_decoded = std::make_unique<instruction []>((m_irom_size + m_iram_size) / 2);
+	if (m_iram_size)
+		m_iram_tap = space(AS_PROGRAM).install_write_tap(0x20300000, 0x20300000 + m_iram_size - 1, "decoded",
+				[this] (offs_t offset, u32 &data, u32 mem_mask) { decoded_invalidate(offset); });
+}
+
+void nuon_mpe_device::device_post_load()
+{
+	// the instruction RAM came back without passing the tap
+	for (u32 i = 0; i < (m_irom_size + m_iram_size) / 2; i++)
+		m_decoded[i].length = 0;
 }
 
 void nuon_mpe_device::device_reset()
@@ -675,8 +692,8 @@ void nuon_mpe_device::step()
 		return;
 	}
 
-	instruction insn;
-	u32 const length = decode(pc, insn);
+	instruction const &insn = fetch_instruction(pc);
+	u32 const length = insn.length;
 	if (insn.unknown)
 	{
 		if (pc != m_unknown_pc)
