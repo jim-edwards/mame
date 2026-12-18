@@ -49,6 +49,21 @@ public:
 	// of its interrupt sources (intsrc bits)
 	void raise_interrupt(u32 bits) { m_ctl[CTL_INTSRC] |= bits; }
 
+	// a source that is a level: its intsrc bits stay set while it is held
+	void set_interrupt_level(u32 bits, bool state);
+
+	// the coprocessor condition flags (cf0 and cf1 in cc), which a unit
+	// outside the MPE drives
+	void set_coprocessor_flags(bool cf0, bool cf1);
+
+	// the registers of units outside the MPE that it reaches at
+	// 20501000-20501fff (MPE 1's VLD DMA, MPE 2's BDU): an address in that
+	// block, read or written
+	using unit_read_delegate = device_delegate<u32 (u8 mpe, u32 addr)>;
+	using unit_write_delegate = device_delegate<void (u8 mpe, u32 addr, u32 data)>;
+	template <typename... T> void set_unit_read(T &&... args) { m_unit_read.set(std::forward<T>(args)...); }
+	template <typename... T> void set_unit_write(T &&... args) { m_unit_write.set(std::forward<T>(args)...); }
+
 	// whether DMA finds memory at a local address (on an N501 it writes
 	// nothing from the holes in the local windows)
 	bool dma_fits(u32 addr) const;
@@ -201,6 +216,8 @@ private:
 
 	u32 ctlreg_r(offs_t offset);
 	void ctlreg_w(offs_t offset, u32 data, u32 mem_mask = ~0);
+	u32 unit_r(offs_t offset);
+	void unit_w(offs_t offset, u32 data, u32 mem_mask = ~0);
 	u32 ctl_read(u16 slot);
 	void ctl_write(u16 slot, u32 data);
 
@@ -270,6 +287,10 @@ private:
 	bool m_go;
 	bool m_single_step;
 	bool m_was_reset;
+	u32 m_int_level;    // intsrc bits held by level sources
+
+	unit_read_delegate m_unit_read;
+	unit_write_delegate m_unit_write;
 
 	// a taken branch waiting for its delay slots to pass
 	u32 m_branch_target;

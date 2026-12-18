@@ -17,7 +17,8 @@ bool nuon_mpe_device::load_fits(u32 addr) const
 {
 	auto const in = [addr] (u32 base, u32 size) { return addr >= base && addr - base < size; };
 	return in(0x20000000, m_dtrom_size) || in(0x20100000, m_dtram_size) || in(0x20300000, m_iram_size)
-			|| in(0x20400000, m_tag_size) || in(0x20480000, m_tag_size) || in(0x20500000, 0x1000);
+			|| in(0x20400000, m_tag_size) || in(0x20480000, m_tag_size) || in(0x20500000, 0x1000)
+			|| (!m_unit_read.isnull() && in(0x20501000, 0x1000));
 }
 
 u32 nuon_mpe_device::load(u32 addr, int bytes)

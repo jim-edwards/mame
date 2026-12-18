@@ -54,7 +54,7 @@
     - pixel transfer timing: costed as a linear one moving as many longs
       as the pixels fill in MPE memory, unmeasured
     - the sparse and byte/word linear modes, and chaining
-    - the MPEG and triple and double buffer types
+    - the triple and double buffer types
 */
 
 #include "emu.h"
@@ -154,6 +154,9 @@ attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command)
 		{
 		case 0:
 			longs = dma_linear(mpe, other_bus, cmd);
+			break;
+		case 2:
+			longs = other_bus ? 0 : mcu_motion(mpe, cmd);
 			break;
 		case 3:
 			size = 32;

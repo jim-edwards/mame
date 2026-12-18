@@ -163,6 +163,40 @@ private:
 	u32 &audio(u32 reg) { return m_io[2][reg & (IO_REGS - 1)]; }
 	u32 audio(u32 reg) const { return m_io[2][reg & (IO_REGS - 1)]; }
 
+	// MPE 1's VLD DMA and the macroblock decoding unit (ariesbdu.cpp), and
+	// the motion compensation unit (ariesmcu.cpp)
+	static constexpr unsigned BS_SIZE = 4096;  // the bit shifter's data, in bytes
+	struct mcu_macroblock { s16 block[6][64]; u8 cbp; bool field_dct; };
+	u32 unit_read(u8 mpe, u32 addr);
+	void unit_write(u8 mpe, u32 addr, u32 data);
+	void bdu_start();
+	void bdu_reset();
+	void bdu_reset_shifter();
+	void bdu_reset_dc();
+	void bdu_command(u32 cmd);
+	bool bdu_comm(u8 from, const u32 *packet, u8 info);
+	void vdma_ready();
+	bool vdma_read(u16 &data);
+	u32 bdu_available() const;
+	bool bdu_fill(u32 bits);
+	void bdu_compact(bool force = false);
+	u32 bdu_peek_at(u32 pos, unsigned n) const;
+	u32 bdu_peek(unsigned n) const { return bdu_peek_at(m_bs_pos, n); }
+	void bdu_flags();
+	void bdu_continue();
+	attotime bdu_now() const;
+	int bdu_decode_block(u32 &pos, int block, s32 *levels, u32 &codes);
+	void bdu_dequantize(s32 *f, bool intra) const;
+	void bdu_decode();
+	TIMER_CALLBACK_MEMBER(bdu_done);
+	void mcu_start();
+	void mcu_reset();
+	void mcu_take(const mcu_macroblock &mb, const attotime &when);
+	void mcu_load_residual();
+	u32 mcu_motion(u8 mpe, const u32 *cmd);
+	bool mcu_command(u32 command, u32 &result);
+	TIMER_CALLBACK_MEMBER(mcu_dct_done);
+
 	// general purpose IO pins 0-15 (gpioCtrl0-1, gpioAt0-1)
 	void gpio_write(int group, u32 data, bool atomic);
 	u32 gpio_read(int group);
@@ -203,8 +237,6 @@ private:
 	// (0 main, 1 overlay, 2 sub-picture, 3 sub-picture highlight)
 	u32 m_dmac[64];
 	u32 m_dmac_channel[4][16];
-	u8 m_dmac_semaphore[256];
-	u8 m_dmac_semaphore_reg;
 
 	emu_timer *m_cdi_timer;
 	u32 m_cdi_config;
@@ -229,6 +261,39 @@ private:
 	attotime m_spb_bit_time;
 
 	devcb_write_line::array<16> m_gpio_out;
+
+	u32 m_vdma_ctl[2], m_vdma_ptr[2];  // vdmactla/b, vdmaptra/b
+	u8 m_vdma_offset[2];           // the byte of the vector next
+	u8 m_vdma_channel;             // the channel being read
+	u8 m_bs_buf[BS_SIZE];          // the stream the bit shifter holds
+	u32 m_bs_pos;                  // its next bit
+	u32 m_bs_end;                  // the bytes in it
+	u32 m_bdu_mode, m_bdu_mblock, m_bdu_cbp, m_bdu_ctrl, m_bdu_status, m_bdu_cmd, m_bdu_bits;
+	s32 m_bdu_dc_pred[3];          // Y, Cb, Cr
+	bool m_bdu_searching;          // for a start code
+	bool m_bdu_start_found;        // coprCC[1]
+	bool m_bdu_decode_pending;     // a macroblock waiting for data
+	u8 m_bdu_weights[128];         // non-intra, then intra, raster order
+	u16 m_bdu_dzz[64];             // the de-zigzag memory
+	u32 m_bdu_comm_cmd, m_bdu_comm_left, m_bdu_comm_index;
+	bool m_bdu_busy;               // decoding a macroblock
+	emu_timer *m_bdu_timer;
+
+	s16 m_mcu_block[2][6][64];     // IDCT output of two macroblocks
+	u8 m_mcu_cbp[2];
+	bool m_mcu_field_dct[2];
+	u8 m_mcu_count, m_mcu_head;    // macroblocks held; the oldest
+	u8 m_mcu_pred[3][16][16];      // the prediction: Y, Cr, Cb by line
+	u8 m_mcu_predicted[3][16];     // lines with a prediction
+	s16 m_mcu_residual[3][16][16]; // the macroblock being written
+	bool m_mcu_have_residual;
+	u32 m_mcu_ram[256];
+	u8 m_mcu_semaphore_reg;
+	u32 m_mcu_high;                // the high half of a location to write
+	u8 m_mcu_dct_block, m_mcu_dct_index;
+	emu_timer *m_mcu_dct_timer;
+	attotime m_mcu_dct_due[2];     // when each macroblock's IDCT is done
+	u8 m_mcu_dct_waiting;
 
 	sound_stream *m_audio_stream;
 	emu_timer *m_audio_timer;
