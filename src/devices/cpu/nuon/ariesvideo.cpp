@@ -33,7 +33,9 @@
     video clock, both fields drawn together.  The main channel shows 16-
     or 32-bit pixels (modes 1 to 3), scaled across by pixHscale; the
     overlay those, or 4- or 8-bit pixels through the color lookup table
-    (modes 0 and 9), with pixel doubling.  An overlay pixel's transparency
+    (modes 0 and 9), with pixel doubling.  How the pixels are kept in
+    SDRAM is the DMA controller's: its pixel type for the channel, which
+    for 16-bit pixels may come with mode 2 as well as 1.  An overlay pixel's transparency
     runs from 0 (opaque) to ff (transparent): the fourth byte of a 32-bit
     pixel or color, or one level for all 16-bit pixels; a color of all
     zeros is always transparent.
@@ -91,11 +93,13 @@ constexpr u32 CTRL_MAIN_MODE = 0, CTRL_MAIN_ON = 7, CTRL_OVERLAY_ON = 15, CTRL_O
 
 // a channel's DMA controller registers: the base (in 128-byte units), the
 // map's width in columns of tiles (a cluster group counting as one), the
-// map lines for each line of a field (register 9 bits 21-20) and whether
-// the map is in clusters (bit 14), and the vertical step (1.14, bit 0 a
-// flag); the bits of register 9 are as the N501's software sets them for
-// maps of each kind
+// map lines for each line of a field (register 9 bits 21-20), whether the
+// map is in clusters (bit 14) and its pixel type (bits 10-7, numbered as
+// in an MPE's pixel DMA), and the vertical step (1.14, bit 0 a flag); the
+// bits of register 9 are as the N501's BIOS sets them for maps of each
+// kind and type
 constexpr u32 CHANNEL_BASE = 0x0, CHANNEL_COLUMNS = 0x8, CHANNEL_FIELD = 0x9, CHANNEL_VSTEP = 0xd;
+constexpr int CHANNEL_TYPE = 7;
 
 // where the picture starts: the tick of a line and the line of a field the
 // N501's BIOS puts its full-screen windows at
@@ -311,11 +315,8 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
 	u32 const mode = BIT(ctrl, overlay ? CTRL_OVERLAY_MODE : CTRL_MAIN_MODE, 5);
 	switch (mode)
 	{
-	case 0: c.bits = 4; c.clut = true; break;
-	case 1: c.bits = 16; break;
-	case 2: c.bits = 32; break;
-	case 3: c.bits = 32; c.z = true; break;
-	case 9: c.bits = 8; c.clut = true; break;
+	case 0: case 9: c.clut = true; break;
+	case 1: case 2: case 3: break;
 	default:
 		LOGVIDEO("%s channel mode %d not shown\n", overlay ? "overlay" : "main", mode);
 		return c;
@@ -324,7 +325,27 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
 	if (!overlay && c.clut)
 		return c;
 
+	// the pixels in SDRAM are the channel's DMA type, whatever the mode:
+	// the N501's BIOS shows its 16-bit NUON logo in mode 2
 	u32 const *const dmac = m_dmac_channel[overlay ? 1 : 0];
+	u32 const type = BIT(dmac[CHANNEL_FIELD], CHANNEL_TYPE, 4);
+	switch (type)
+	{
+	case 1: c.bits = 4; break;
+	case 2: case 8: c.bits = 16; break;
+	case 3: c.bits = 8; break;
+	case 4: c.bits = 32; break;
+	case 5: c.bits = 16; c.z = true; break;
+	case 6: c.bits = 32; c.z = true; break;
+	default:
+		LOGVIDEO("%s channel DMA type %d not shown\n", overlay ? "overlay" : "main", type);
+		return c;
+	}
+	if (c.clut != (c.bits <= 8))
+	{
+		LOGVIDEO("%s channel mode %d with DMA type %d not shown\n", overlay ? "overlay" : "main", mode, type);
+		return c;
+	}
 	c.cluster = BIT(dmac[CHANNEL_FIELD], 14);
 	int const tile_width = 128 / c.bits; // pixels across a tile row
 	c.on = true;
