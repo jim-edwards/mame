@@ -207,7 +207,7 @@ private:
 	uint16_t m_tb0_cp[2];
 	uint16_t m_tb0_uc;
 	uint32_t m_tb0_pre;
-	int m_tb0_in[2];
+	u8 m_tb0_in[2];
 
 	// serial channel 0
 	devcb_write8 m_tx_byte_cb;
