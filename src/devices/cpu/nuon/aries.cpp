@@ -34,9 +34,10 @@
 
     TODO:
     - the Communication Bus units: video output (id 65) beyond its
-      counters, video input (66), audio (67), debug (68), miscellaneous IO
-      (69) beyond its timers, ROM bus (70), DMA controller (71), external
-      host (72) and BDU (73); bus arbitration and latency
+      counters, video input (66), audio (67) beyond its main DMA output,
+      debug (68), miscellaneous IO (69) beyond its timers and GPIO pins
+      0-15, ROM bus (70), DMA controller (71), external host (72) and BDU
+      (73); bus arbitration and latency
     - Main Bus and Other Bus DMA
     - what the Other Bus IO area holds
     - the boot: MPE 0 starts in its instruction ROM and the others halted
@@ -85,6 +86,8 @@ enum : u32
 	MISC_TIMER0 = 0x001,
 	MISC_TIMER1 = 0x002,
 	MISC_TIMER2 = 0x003,
+	MISC_GPIO_CTRL0 = 0x020, // pins 0-7, and 8-15 in the next
+	MISC_GPIO_AT0 = 0x028,
 	MISC_CTRL = 0x200
 };
 
@@ -109,6 +112,7 @@ ROM_END
 nuon_aries2_device::nuon_aries2_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: device_t(mconfig, NUON_ARIES2, tag, owner, clock)
 	, device_memory_interface(mconfig, *this)
+	, device_sound_interface(mconfig, *this)
 	, m_main_bus_config("main_bus", ENDIANNESS_BIG, 32, 32, 0, address_map_constructor(FUNC(nuon_aries2_device::main_bus_map), this))
 	, m_other_bus_config("other_bus", ENDIANNESS_BIG, 32, 32, 0, address_map_constructor(FUNC(nuon_aries2_device::other_bus_map), this))
 	, m_mpe(*this, "mpe%u", 0U)
@@ -117,6 +121,8 @@ nuon_aries2_device::nuon_aries2_device(const machine_config &mconfig, const char
 	, m_spb_scl(*this)
 	, m_spb_sda(*this)
 	, m_spb_sda_in(*this, 1)
+	, m_gpio_out(*this)
+	, m_audio_clock(0)
 {
 }
 
@@ -182,6 +188,7 @@ void nuon_aries2_device::device_start()
 	m_ctrl_reset.resolve();
 	cdi_start();
 	spb_start();
+	audio_start();
 
 	m_ctrl_timer = timer_alloc(FUNC(nuon_aries2_device::ctrl_done), this);
 	m_ctrl_forward_timer = timer_alloc(FUNC(nuon_aries2_device::ctrl_forward), this);
@@ -220,6 +227,7 @@ void nuon_aries2_device::device_reset()
 
 	cdi_reset();
 	spb_reset();
+	audio_reset();
 }
 
 // MPE n's local memory, as the buses see it at 20000000 + n * 00800000
@@ -331,6 +339,8 @@ u32 nuon_aries2_device::io_read(u8 from, u8 unit, u32 reg)
 	{
 	case COMM_VIDEO_OUT:
 		return video_out_read(from, reg);
+	case COMM_AUDIO:
+		return audio_read(reg);
 	case COMM_MISC_IO:
 		return misc_io_read(reg);
 	default:
@@ -345,6 +355,9 @@ void nuon_aries2_device::io_write(u8 unit, u32 reg, u32 data)
 	{
 	case COMM_VIDEO_OUT:
 		video_out_write(reg, data);
+		return;
+	case COMM_AUDIO:
+		audio_write(reg, data);
 		return;
 	case COMM_MISC_IO:
 		misc_io_write(reg, data);
@@ -364,6 +377,8 @@ u32 nuon_aries2_device::misc_io_read(u32 reg)
 		return system_timer_count(reg - MISC_TIMER0);
 	if (reg >= MISC_CTRL && reg < MISC_CTRL + 0x100)
 		return ctrl_read(reg);
+	if (reg == MISC_GPIO_CTRL0 || reg == MISC_GPIO_CTRL0 + 1)
+		return gpio_read(reg - MISC_GPIO_CTRL0);
 	LOGCOMM("%s: miscellaneous IO register %x read, not emulated\n", machine().describe_context(), reg);
 	return misc(reg);
 }
@@ -373,6 +388,16 @@ void nuon_aries2_device::misc_io_write(u32 reg, u32 data)
 	if (reg >= MISC_CTRL && reg < MISC_CTRL + 0x100)
 	{
 		ctrl_write(reg, data);
+		return;
+	}
+	if (reg == MISC_GPIO_CTRL0 || reg == MISC_GPIO_CTRL0 + 1)
+	{
+		gpio_write(reg - MISC_GPIO_CTRL0, data, false);
+		return;
+	}
+	if (reg == MISC_GPIO_AT0 || reg == MISC_GPIO_AT0 + 1)
+	{
+		gpio_write(reg - MISC_GPIO_AT0, data, true);
 		return;
 	}
 	misc(reg) = data;
@@ -391,6 +416,53 @@ void nuon_aries2_device::misc_io_write(u32 reg, u32 data)
 		LOGCOMM("%s: miscellaneous IO register %x = %08x, not emulated\n", machine().describe_context(), reg, data);
 		break;
 	}
+}
+
+// GPIO pins 0-15, eight to a register, four bits a pin (bit 0 up): the
+// output enable, the output, and the pin as read.  The atomic registers
+// take four bits a pin as well: clear and set the enable, clear and set
+// the output; zeros leave a pin as it is.  A pin goes to the gpio_out
+// callback while it is an output.  Pins taken by their special functions
+// (2 and 3, the serial peripheral bus) are not told apart yet.
+void nuon_aries2_device::gpio_write(int group, u32 data, bool atomic)
+{
+	u32 &ctrl = misc(MISC_GPIO_CTRL0 + group);
+	u32 const old = ctrl;
+	if (!atomic)
+		ctrl = data & 0x33333333;
+	else
+	{
+		for (int pin = 0; pin < 8; pin++)
+		{
+			int const shift = pin * 4;
+			if (BIT(data, shift))
+				ctrl &= ~(1U << shift);
+			if (BIT(data, shift + 1))
+				ctrl |= 1U << shift;
+			if (BIT(data, shift + 2))
+				ctrl &= ~(2U << shift);
+			if (BIT(data, shift + 3))
+				ctrl |= 2U << shift;
+		}
+	}
+	for (int pin = 0; pin < 8; pin++)
+	{
+		int const shift = pin * 4;
+		if (BIT(ctrl, shift) && (!BIT(old, shift) || BIT(old, shift + 1) != BIT(ctrl, shift + 1)))
+			m_gpio_out[group * 8 + pin](BIT(ctrl, shift + 1));
+	}
+}
+
+// a pin that is an output reads as it is driven; the others read 0 (what
+// the boards put on them is not emulated)
+u32 nuon_aries2_device::gpio_read(int group)
+{
+	u32 const ctrl = misc(MISC_GPIO_CTRL0 + group);
+	u32 data = ctrl;
+	for (int pin = 0; pin < 8; pin++)
+		if (BIT(ctrl, pin * 4) && BIT(ctrl, pin * 4 + 1))
+			data |= 4U << (pin * 4);
+	return data;
 }
 
 attotime nuon_aries2_device::system_timer_period(int n)
