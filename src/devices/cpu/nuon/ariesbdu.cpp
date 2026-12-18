@@ -75,6 +75,8 @@
 #include "aries.h"
 
 #include <bit>
+#include <cmath>
+#include <numbers>
 
 #define LOG_BDU  (1U << 1)
 #define LOG_VDMA (1U << 2)
@@ -245,26 +247,19 @@ vlc_lookup const &dct_table(bool b15)
 	return tables[b15 ? 1 : 0];
 }
 
+} // anonymous namespace
+
 // the 8x8 IDCT, separable, in double precision, rounded and clipped to
 // -256..255: well inside IEEE 1180, as VM Labs say theirs is
-void idct(s16 *block)
+void nuon_aries2_device::bdu_idct(s16 *block) const
 {
-	static double c[8][8];
-	static bool ready = false;
-	if (!ready)
-	{
-		for (int x = 0; x < 8; x++)
-			for (int u = 0; u < 8; u++)
-				c[x][u] = (u ? 0.5 : 0.5 / std::sqrt(2.0)) * std::cos((2 * x + 1) * u * M_PI / 16);
-		ready = true;
-	}
 	double tmp[64];
 	for (int v = 0; v < 8; v++)
 		for (int x = 0; x < 8; x++)
 		{
 			double sum = 0;
 			for (int u = 0; u < 8; u++)
-				sum += c[x][u] * block[v * 8 + u];
+				sum += m_idct_basis[x][u] * block[v * 8 + u];
 			tmp[v * 8 + x] = sum;
 		}
 	for (int x = 0; x < 8; x++)
@@ -272,15 +267,17 @@ void idct(s16 *block)
 		{
 			double sum = 0;
 			for (int v = 0; v < 8; v++)
-				sum += c[y][v] * tmp[v * 8 + x];
+				sum += m_idct_basis[y][v] * tmp[v * 8 + x];
 			block[y * 8 + x] = s16(std::clamp<int>(int(std::floor(sum + 0.5)), -256, 255));
 		}
 }
 
-} // anonymous namespace
-
 void nuon_aries2_device::bdu_start()
 {
+	for (int x = 0; x < 8; x++)
+		for (int u = 0; u < 8; u++)
+			m_idct_basis[x][u] = (u ? 0.5 : 0.5 / std::numbers::sqrt2) * std::cos((2 * x + 1) * u * std::numbers::pi / 16);
+
 	m_bdu_timer = timer_alloc(FUNC(nuon_aries2_device::bdu_done), this);
 	save_item(NAME(m_vdma_ctl));
 	save_item(NAME(m_vdma_ptr));
@@ -538,7 +535,11 @@ bool nuon_aries2_device::bdu_fill(u32 bits)
 	while (bdu_available() < bits)
 	{
 		if (m_bs_end + 2 > BS_SIZE)
+		{
 			bdu_compact(true);
+			if (m_bs_end + 2 > BS_SIZE)
+				return false;
+		}
 		u16 data;
 		if (!vdma_read(data))
 			return false;
@@ -799,7 +800,7 @@ void nuon_aries2_device::bdu_decode()
 		bdu_dequantize(levels, intra);
 		for (int i = 0; i < 64; i++)
 			mb.block[b][i] = levels[i];
-		idct(mb.block[b]);
+		bdu_idct(mb.block[b]);
 	}
 
 	if (result == 1)

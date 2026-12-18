@@ -187,6 +187,7 @@ private:
 	attotime bdu_now() const;
 	int bdu_decode_block(u32 &pos, int block, s32 *levels, u32 &codes);
 	void bdu_dequantize(s32 *f, bool intra) const;
+	void bdu_idct(s16 *block) const;
 	void bdu_decode();
 	TIMER_CALLBACK_MEMBER(bdu_done);
 	void mcu_start();
@@ -278,6 +279,7 @@ private:
 	u32 m_bdu_comm_cmd, m_bdu_comm_left, m_bdu_comm_index;
 	bool m_bdu_busy;               // decoding a macroblock
 	emu_timer *m_bdu_timer;
+	double m_idct_basis[8][8];     // C(u)/2 cos((2x + 1)u pi/16)
 
 	s16 m_mcu_block[2][6][64];     // IDCT output of two macroblocks
 	u8 m_mcu_cbp[2];

@@ -39,7 +39,6 @@
       0-15, ROM bus (70), DMA controller (71) beyond the video channels
       and the motion compensation unit, and external host (72); bus
       arbitration and latency
-    - Main Bus and Other Bus DMA
     - what the Other Bus IO area holds
     - the boot: MPE 0 starts in its instruction ROM and the others halted
       (configa's reset field on an N501); what sets the top bits of

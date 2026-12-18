@@ -333,6 +333,8 @@ Emulation status of the other chips
 #include "multibyte.h"
 
 #include <bit>
+#include <cmath>
+#include <numbers>
 
 #define VERBOSE (0)
 #include "logmacro.h"
@@ -438,7 +440,7 @@ private:
 	void panel_deliver();
 	emu_timer *m_remote_timer = nullptr;
 	required_ioport_array<2> m_remote;
-	int m_remote_key = -1;      // the key held, by its code
+	int32_t m_remote_key = -1;  // the key held, by its code
 	uint8_t m_remote_repeat = 0; // polls until it is sent again
 	uint8_t m_panel_queue[8]{}; // codes waiting for the HAL to take them
 	uint8_t m_panel_count = 0;
@@ -492,9 +494,9 @@ private:
 	static constexpr attotime FG_PERIOD_DVD = attotime::from_usec(2000);
 	static constexpr attotime FG_PERIOD_CD = attotime::from_usec(5120);
 	attotime fg_period() const { return BIT(m_sic1_command[0x08], 10) ? FG_PERIOD_CD : FG_PERIOD_DVD; }
-	int m_tray = 0;      // 0 closed, TRAY_TRAVEL open
+	int32_t m_tray = 0;  // 0 closed, TRAY_TRAVEL open
 	uint8_t m_tray_motor = 0;
-	int m_sled = 50;     // 0 at the inner limit
+	int32_t m_sled = 50; // 0 at the inner limit
 	bool m_sled_limit = false;
 	uint8_t m_host_port8 = 0;
 	uint16_t m_rf_shift = 0;
@@ -938,8 +940,8 @@ void n5xx_state::buffer_sector()
 void n5xx_state::track_jump(int tracks)
 {
 	constexpr double R0 = 24.0, PITCH = 0.74e-3, SECTOR = 5.1455;
-	double const r = std::sqrt(std::max(R0 * R0 + (double(m_psn) - 0x30000) * PITCH * SECTOR / M_PI, 1.0));
-	double const per_turn = 2.0 * M_PI * r / SECTOR;
+	double const r = std::sqrt(std::max(R0 * R0 + (double(m_psn) - 0x30000) * PITCH * SECTOR / std::numbers::pi, 1.0));
+	double const per_turn = 2.0 * std::numbers::pi * r / SECTOR;
 	int64_t const psn = int64_t(m_psn) + int64_t(tracks * per_turn);
 	m_psn = uint32_t(std::clamp<int64_t>(psn, 0x20000, 0x26054f));
 	LOG("track jump %d to sector %x\n", tracks, m_psn);
