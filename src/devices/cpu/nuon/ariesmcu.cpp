@@ -217,7 +217,7 @@ u32 nuon_aries2_device::mcu_motion(u8 mpe, const u32 *cmd)
 	u32 const stride = BIT(flags, 16, 8) * 16;
 	u32 const shape = BIT(flags, MP_SHAPE, 3);
 	bool const field = shape >= 2;
-	u32 const base = (cmd[1] & ~0x81U) + (field && BIT(cmd[1], 7) ? stride : 0);
+	u32 const base = (cmd[1] & 0x7fffff7eU) + (field && BIT(cmd[1], 7) ? stride : 0);
 	u32 const line_step = field ? stride * 2 : stride;
 	// rows of the macroblock: all of them, or one field's
 	int const rows = shape >= 4 ? size / 2 : size;

@@ -36,7 +36,8 @@
     in the nop form, which skips them.  There are no interlocks.
 
     TODO:
-    - caches, DMA, interrupts, and the timing that goes with them
+    - the data cache's replacement order, and the timing of its misses to
+      SDRAM, which differ from an N501's in nuon-probe's cache tests
     - the instruction ROM can only be read by DMA and instruction fetch
 */
 

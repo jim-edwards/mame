@@ -4543,7 +4543,6 @@ if BUSES["NUON_CTRL"] then
 	}
 end
 
-
 ---------------------------------------------------
 --
 --@src/devices/bus/odyssey2/slot.h,BUSES["O2"] = true
