@@ -65,6 +65,9 @@ nuon_mpe_device::nuon_mpe_device(const machine_config &mconfig, const char *tag,
 	, m_dtram_size(0)
 	, m_iram_size(0)
 	, m_tag_size(0)
+	, m_int_level(0)
+	, m_unit_read(*this)
+	, m_unit_write(*this)
 	, m_comm_send(*this)
 	, m_dma_request(*this)
 	, m_bus_read(*this)
@@ -97,6 +100,7 @@ void nuon_mpe_device::local_map(address_map &map)
 		map(0x20480000, 0x20480000 + m_tag_size - 1).ram();
 	}
 	map(0x20500000, 0x20500fff).rw(FUNC(nuon_mpe_device::ctlreg_r), FUNC(nuon_mpe_device::ctlreg_w));
+	map(0x20501000, 0x20501fff).rw(FUNC(nuon_mpe_device::unit_r), FUNC(nuon_mpe_device::unit_w));
 }
 
 void nuon_mpe_device::device_resolve_objects()
@@ -105,6 +109,8 @@ void nuon_mpe_device::device_resolve_objects()
 	m_dma_request.resolve();
 	m_bus_read.resolve();
 	m_bus_write.resolve();
+	m_unit_read.resolve();
+	m_unit_write.resolve();
 }
 
 void nuon_mpe_device::device_start()
@@ -139,6 +145,7 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_go));
 	save_item(NAME(m_single_step));
 	save_item(NAME(m_was_reset));
+	save_item(NAME(m_int_level));
 	save_item(NAME(m_branch_target));
 	save_item(NAME(m_branch_slots));
 	save_item(NAME(m_serial));
@@ -178,6 +185,7 @@ void nuon_mpe_device::reset_mpe()
 {
 	std::fill(std::begin(m_r), std::end(m_r), 0);
 	std::fill(std::begin(m_ctl), std::end(m_ctl), 0);
+	m_ctl[CTL_INTSRC] = m_int_level;
 	m_ctl[CTL_EXCEPHALTEN] = 0x1fff;
 	m_writes.clear();
 	m_serial = 0;
@@ -306,7 +314,7 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 		m_ctl[CTL_INTSRC] |= data;
 		break;
 	case CTL_INTCLR:
-		m_ctl[CTL_INTSRC] &= ~data;
+		m_ctl[CTL_INTSRC] &= ~data | m_int_level;
 		break;
 	case CTL_INTCTL:
 		// pairs of bits: the upper one sets a mask, the lower one clears it
@@ -413,6 +421,36 @@ void nuon_mpe_device::ctlreg_w(offs_t offset, u32 data, u32 mem_mask)
 		COMBINE_DATA(&value);
 		ctl_write(offset >> 2, value);
 	}
+}
+
+// MPE 1's VLD DMA and MPE 2's BDU are outside the MPE
+u32 nuon_mpe_device::unit_r(offs_t offset)
+{
+	if (m_unit_read.isnull())
+		return 0;
+	return m_unit_read(m_number, 0x20501000 + offset * 4);
+}
+
+void nuon_mpe_device::unit_w(offs_t offset, u32 data, u32 mem_mask)
+{
+	if (!m_unit_write.isnull())
+		m_unit_write(m_number, 0x20501000 + offset * 4, data);
+}
+
+void nuon_mpe_device::set_interrupt_level(u32 bits, bool state)
+{
+	if (state)
+	{
+		m_int_level |= bits;
+		m_ctl[CTL_INTSRC] |= bits;
+	}
+	else
+		m_int_level &= ~bits;
+}
+
+void nuon_mpe_device::set_coprocessor_flags(bool cf0, bool cf1)
+{
+	m_ctl[CTL_CC] = (m_ctl[CTL_CC] & ~(CC_CF0 | CC_CF1)) | (cf0 ? CC_CF0 : 0) | (cf1 ? CC_CF1 : 0);
 }
 
 // A packet goes to its target when the bus allows; one that is refused is

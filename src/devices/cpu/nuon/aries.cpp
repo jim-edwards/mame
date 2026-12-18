@@ -36,8 +36,9 @@
     - the Communication Bus units: video output (id 65) beyond its
       counters, video input (66), audio (67) beyond its main DMA output,
       debug (68), miscellaneous IO (69) beyond its timers and GPIO pins
-      0-15, ROM bus (70), DMA controller (71), external host (72) and BDU
-      (73); bus arbitration and latency
+      0-15, ROM bus (70), DMA controller (71) beyond the video channels
+      and the motion compensation unit, and external host (72); bus
+      arbitration and latency
     - Main Bus and Other Bus DMA
     - what the Other Bus IO area holds
     - the boot: MPE 0 starts in its instruction ROM and the others halted
@@ -149,6 +150,11 @@ void nuon_aries2_device::device_add_mconfig(machine_config &config)
 		m_mpe[i]->set_bus_read(*this, FUNC(nuon_aries2_device::bus_read));
 		m_mpe[i]->set_bus_write(*this, FUNC(nuon_aries2_device::bus_write));
 	}
+	for (int i = 1; i < 3; i++)
+	{
+		m_mpe[i]->set_unit_read(*this, FUNC(nuon_aries2_device::unit_read));
+		m_mpe[i]->set_unit_write(*this, FUNC(nuon_aries2_device::unit_write));
+	}
 
 	m_mpe[0]->set_memory(0x2000, 0x2000, 0x400);
 	m_mpe[0]->set_data_rom("^mpe0_dtrom", 0x4000);
@@ -177,8 +183,6 @@ void nuon_aries2_device::device_start()
 	save_item(NAME(m_io_packed));
 	save_item(NAME(m_dmac));
 	save_item(NAME(m_dmac_channel));
-	save_item(NAME(m_dmac_semaphore));
-	save_item(NAME(m_dmac_semaphore_reg));
 
 	for (auto &t : m_system_timer)
 		t = timer_alloc(FUNC(nuon_aries2_device::system_timer), this);
@@ -189,6 +193,8 @@ void nuon_aries2_device::device_start()
 	cdi_start();
 	spb_start();
 	audio_start();
+	bdu_start();
+	mcu_start();
 
 	m_ctrl_timer = timer_alloc(FUNC(nuon_aries2_device::ctrl_done), this);
 	m_ctrl_forward_timer = timer_alloc(FUNC(nuon_aries2_device::ctrl_forward), this);
@@ -208,8 +214,6 @@ void nuon_aries2_device::device_reset()
 	std::fill(&m_io_packed[0][0], &m_io_packed[0][0] + IO_UNITS * 64, 0);
 	std::fill(std::begin(m_dmac), std::end(m_dmac), 0);
 	std::fill(&m_dmac_channel[0][0], &m_dmac_channel[0][0] + 4 * 16, 0);
-	std::fill(std::begin(m_dmac_semaphore), std::end(m_dmac_semaphore), 0);
-	m_dmac_semaphore_reg = 0;
 	for (auto &t : m_system_timer)
 		t->adjust(attotime::never);
 	m_video_beam->adjust(attotime::never);
@@ -228,6 +232,8 @@ void nuon_aries2_device::device_reset()
 	cdi_reset();
 	spb_reset();
 	audio_reset();
+	bdu_reset();
+	mcu_reset();
 }
 
 // MPE n's local memory, as the buses see it at 20000000 + n * 00800000
@@ -276,6 +282,8 @@ bool nuon_aries2_device::comm_send(u8 from, u8 target, const u32 *packet, u8 inf
 		return cdi_command(from, packet, info);
 	if (target == COMM_SERIAL_BUS)
 		return spb_command(from, packet, info);
+	if (target == COMM_BDU)
+		return bdu_comm(from, packet, info);
 	if (target == COMM_VIDEO_IN)
 	{
 		// the NUON kernel's start-up sends this unit a packet of zeros and

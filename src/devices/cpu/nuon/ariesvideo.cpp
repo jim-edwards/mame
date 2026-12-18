@@ -40,8 +40,15 @@
     pixel or color, or one level for all 16-bit pixels; a color of all
     zeros is always transparent.
 
+    Main channel modes 16-19 show a decoded MPEG frame (see ariesmcu.cpp):
+    a map of Y, a byte a pixel, from register 0, and a map of Cr and Cb
+    pairs at half the resolution each way from register 2, both with lines
+    of register 8 bits 9-0 times 16 bytes.  Modes 18 and 19 are for
+    interlaced pictures, whose chroma lines alternate between the fields.
+
     TODO:
-    - the triple and double buffer modes (4 to 8) and MPEG frames
+    - the triple and double buffer modes (4 to 8), MPEG chroma
+      interpolation (modes 17 and 19) and MPEG-1 doubling (mode 20)
     - which line each field starts at (the software's own choices are
       assumed), the fetch length and offsets, filtering
     - the sub-picture unit
@@ -98,7 +105,7 @@ constexpr u32 CTRL_MAIN_MODE = 0, CTRL_MAIN_ON = 7, CTRL_OVERLAY_ON = 15, CTRL_O
 // in an MPE's pixel DMA), and the vertical step (1.14, bit 0 a flag); the
 // bits of register 9 are as the N501's BIOS sets them for maps of each
 // kind and type
-constexpr u32 CHANNEL_BASE = 0x0, CHANNEL_COLUMNS = 0x8, CHANNEL_FIELD = 0x9, CHANNEL_VSTEP = 0xd;
+constexpr u32 CHANNEL_BASE = 0x0, CHANNEL_CHROMA = 0x2, CHANNEL_COLUMNS = 0x8, CHANNEL_FIELD = 0x9, CHANNEL_VSTEP = 0xd;
 constexpr int CHANNEL_TYPE = 7;
 
 // where the picture starts: the tick of a line and the line of a field the
@@ -231,50 +238,33 @@ void nuon_aries2_device::video_out_write_mode2(u32 packed)
 	video_out_write(reg, value);
 }
 
-// One long of a packet to the DMA controller.  With bit 31 clear it is a
-// register write; with bit 31 set, a command the controller answers with
-// a packet whose first long is the result.  Commands 78-7b (in bits 31-25)
-// test bits (mask in bits 7-0) of one of 256 semaphores (number in bits
-// 23-16) or of the semaphore register and set (78, 7a) or clear (79, 7b)
-// them, answering with the bits as they were; the others answer 0.
+// One long of a packet to the DMA controller.  With bits 30-27 set it is a
+// command for the motion compensation unit (see mcu_command).  Otherwise,
+// with bit 31 clear it is a register write; with bit 31 set the controller
+// answers with a packet whose first long is the result, taken to be the
+// register's value (the N501's NUON kernel asks for e0000000, its own
+// register 20, and the use it makes of it is not known).
 bool nuon_aries2_device::dmac_command(u32 command, u32 &result)
 {
 	u32 const data = BIT(command, 0, 24);
-	if (!BIT(command, 31))
+	if (BIT(command, 27, 4) == 0xf)
+		return mcu_command(command, result);
+	if (BIT(command, 31))
 	{
-		if (BIT(command, 30))
-		{
-			LOGVIDEO("DMA controller register %02x = %06x\n", BIT(command, 24, 6), data);
-			m_dmac[BIT(command, 24, 6)] = data;
-		}
-		else
-		{
-			LOGVIDEO("DMA controller channel %d register %x = %06x\n", BIT(command, 28, 2), BIT(command, 24, 4), data);
-			m_dmac_channel[BIT(command, 28, 2)][BIT(command, 24, 4)] = data;
-		}
-		return false;
+		result = BIT(command, 30) ? m_dmac[BIT(command, 24, 6)] : m_dmac_channel[BIT(command, 28, 2)][BIT(command, 24, 4)];
+		return true;
 	}
-
-	u8 const mask = BIT(command, 0, 8);
-	u8 &bits = BIT(command, 26) ? m_dmac_semaphore_reg : m_dmac_semaphore[BIT(command, 16, 8)];
-	switch (BIT(command, 25, 7))
+	if (BIT(command, 30))
 	{
-	case 0x78:
-	case 0x7a:
-		result = bits & mask;
-		bits |= mask;
-		break;
-	case 0x79:
-	case 0x7b:
-		result = bits & mask;
-		bits &= ~mask;
-		break;
-	default:
-		LOGVIDEO("DMA controller command %08x\n", command);
-		result = 0;
-		break;
+		LOGVIDEO("DMA controller register %02x = %06x\n", BIT(command, 24, 6), data);
+		m_dmac[BIT(command, 24, 6)] = data;
 	}
-	return true;
+	else
+	{
+		LOGVIDEO("DMA controller channel %d register %x = %06x\n", BIT(command, 28, 2), BIT(command, 24, 4), data);
+		m_dmac_channel[BIT(command, 28, 2)][BIT(command, 24, 4)] = data;
+	}
+	return false;
 }
 
 // BT.601, video levels
@@ -304,6 +294,10 @@ struct nuon_aries2_device::video_channel
 	u32 hfirst = 0;           // the first pixel's position, 2.11
 	u32 clut_high = 0;        // the upper bits of a 4-bit pixel's color
 	u8 alpha16 = 0;           // a 16-bit overlay's transparency
+	bool mpeg = false;        // an MPEG frame: Y, and Cr/Cb pairs at
+	u32 chroma = 0;           // half resolution, in raster maps of
+	u32 stride = 0;           // this many bytes a line
+	bool interlaced = false;  // chroma lines belong to fields
 };
 
 nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
@@ -313,10 +307,17 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
 	if (!BIT(ctrl, overlay ? CTRL_OVERLAY_ON : CTRL_MAIN_ON))
 		return c;
 	u32 const mode = BIT(ctrl, overlay ? CTRL_OVERLAY_MODE : CTRL_MAIN_MODE, 5);
+	u32 const *const dmac = m_dmac_channel[overlay ? 1 : 0];
 	switch (mode)
 	{
 	case 0: case 9: c.clut = true; break;
 	case 1: case 2: case 3: break;
+	case 16: case 17: case 18: case 19:
+		if (overlay)
+			return c;
+		c.mpeg = true;
+		c.interlaced = mode >= 18;
+		break;
 	default:
 		LOGVIDEO("%s channel mode %d not shown\n", overlay ? "overlay" : "main", mode);
 		return c;
@@ -327,10 +328,10 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
 
 	// the pixels in SDRAM are the channel's DMA type, whatever the mode:
 	// the N501's BIOS shows its 16-bit NUON logo in mode 2
-	u32 const *const dmac = m_dmac_channel[overlay ? 1 : 0];
 	u32 const type = BIT(dmac[CHANNEL_FIELD], CHANNEL_TYPE, 4);
-	switch (type)
+	switch (c.mpeg ? ~0U : type)
 	{
+	case ~0U: c.bits = 8; break;
 	case 1: c.bits = 4; break;
 	case 2: case 8: c.bits = 16; break;
 	case 3: c.bits = 8; break;
@@ -341,12 +342,18 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
 		LOGVIDEO("%s channel DMA type %d not shown\n", overlay ? "overlay" : "main", type);
 		return c;
 	}
-	if (c.clut != (c.bits <= 8))
+	if (!c.mpeg && c.clut != (c.bits <= 8))
 	{
 		LOGVIDEO("%s channel mode %d with DMA type %d not shown\n", overlay ? "overlay" : "main", mode, type);
 		return c;
 	}
 	c.cluster = BIT(dmac[CHANNEL_FIELD], 14);
+	if (c.mpeg)
+	{
+		// register 2 is the chroma map, register 8 the line length in 16s
+		c.chroma = dmac[CHANNEL_CHROMA] << 7;
+		c.stride = BIT(dmac[CHANNEL_COLUMNS], 0, 10) * 16;
+	}
 	int const tile_width = 128 / c.bits; // pixels across a tile row
 	c.on = true;
 	c.base = dmac[CHANNEL_BASE] << 7;
@@ -383,6 +390,14 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
 u32 nuon_aries2_device::video_pixel(const video_channel &c, u32 mx, u32 my, bool overlay)
 {
 	address_space &sdram = space(AS_MAIN_BUS);
+	if (c.mpeg)
+	{
+		// the chroma line nearest, of the same field for interlaced
+		// pictures
+		u32 const cy = c.interlaced ? ((my >> 2) << 1) | (my & 1) : my >> 1;
+		u32 const pair = c.chroma + cy * c.stride + (mx & ~1U);
+		return (sdram.read_byte(c.base + my * c.stride + mx) << 24) | (sdram.read_byte(pair) << 16) | (sdram.read_byte(pair + 1) << 8);
+	}
 	bool low;
 	u32 const addr = c.base + pixel_offset(c.xsize, mx, my, c.bits, c.cluster, c.z, low);
 	switch (c.bits)
