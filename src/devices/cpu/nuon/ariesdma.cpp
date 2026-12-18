@@ -53,7 +53,7 @@
     - contention from video and the other units on the buses
     - pixel transfer timing: costed as a linear one moving as many longs
       as the pixels fill in MPE memory, unmeasured
-    - the sparse and byte/word linear modes, chaining and batches
+    - the sparse and byte/word linear modes, and chaining
     - the MPEG and triple and double buffer types
 */
 
@@ -81,6 +81,7 @@ dma_cost const DMA_COST[2][2] = {
 
 enum : u32
 {
+	DMA_BATCH = 1U << 30,
 	DMA_REMOTE = 1U << 28,
 	DMA_DIRECT = 1U << 27,
 	DMA_DUP = 1U << 26,
@@ -135,36 +136,54 @@ u32 nuon_aries2_device::pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool clu
 attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command)
 {
 	address_space &local = m_mpe[mpe]->space(AS_PROGRAM);
-	u32 cmd[6];
-	for (int i = 0; i < 6; i++)
-		cmd[i] = local.read_dword(command + i * 4);
-
-	u32 longs = 0;
-	switch (BIT(cmd[0], 14, 2))
-	{
-	case 0:
-		longs = dma_linear(mpe, other_bus, cmd);
-		break;
-	case 3:
-		if (other_bus)
-			LOGDMA("MPE %d: pixel DMA on the Other Bus\n", mpe);
-		else
-			longs = dma_pixel(mpe, cmd);
-		break;
-	default:
-		LOGDMA("MPE %d: DMA command type %d not emulated (%08x %08x %08x %08x)\n", mpe, BIT(cmd[0], 14, 2),
-				cmd[0], cmd[1], cmd[2], cmd[3]);
-		break;
-	}
-
-	// the data moves now; the MPE sees the transfer finish when the bus
-	// would have, after the ones before it
-	dma_cost const &cost = DMA_COST[other_bus][BIT(cmd[0], 13)];
 	attotime &free = other_bus ? m_other_bus_free[mpe] : m_main_bus_free;
 	attotime const now = m_mpe[mpe]->executing() ? m_mpe[mpe]->local_time() : machine().time();
-	attotime const start = std::max(now, free);
-	attotime const done = start + m_mpe[mpe]->clocks_to_attotime(cost.base + (cost.per_long * longs + 50) / 100);
-	free = done + m_mpe[mpe]->clocks_to_attotime(DMA_RECOVERY + (cost.tail * longs + 50) / 100);
+	attotime done;
+
+	// a batch runs one command after another, each starting on the vector
+	// after the one before: linear commands take one vector, pixel ones two
+	for (int n = 0; ; n++)
+	{
+		u32 cmd[6];
+		for (int i = 0; i < 6; i++)
+			cmd[i] = local.read_dword(command + i * 4);
+
+		u32 longs = 0;
+		u32 size = 16;
+		switch (BIT(cmd[0], 14, 2))
+		{
+		case 0:
+			longs = dma_linear(mpe, other_bus, cmd);
+			break;
+		case 3:
+			size = 32;
+			if (other_bus)
+				LOGDMA("MPE %d: pixel DMA on the Other Bus\n", mpe);
+			else
+				longs = dma_pixel(mpe, cmd);
+			break;
+		default:
+			LOGDMA("MPE %d: DMA command type %d not emulated (%08x %08x %08x %08x)\n", mpe, BIT(cmd[0], 14, 2),
+					cmd[0], cmd[1], cmd[2], cmd[3]);
+			break;
+		}
+
+		// the data moves now; the MPE sees the transfer finish when the bus
+		// would have, after the ones before it
+		dma_cost const &cost = DMA_COST[other_bus][BIT(cmd[0], 13)];
+		attotime const start = std::max(now, free);
+		done = start + m_mpe[mpe]->clocks_to_attotime(cost.base + (cost.per_long * longs + 50) / 100);
+		free = done + m_mpe[mpe]->clocks_to_attotime(DMA_RECOVERY + (cost.tail * longs + 50) / 100);
+
+		if (!(cmd[0] & DMA_BATCH))
+			break;
+		if (n == 255)
+		{
+			LOGDMA("MPE %d: DMA batch at %08x does not end\n", mpe, command);
+			break;
+		}
+		command += size;
+	}
 	return done;
 }
 
