@@ -230,7 +230,8 @@ private:
 
 	// decoding (nuondecode.cpp)
 	static constexpr u32 MAX_INSN_BYTES = 64; // eight packets, each up to 8 bytes with a prefix
-	const instruction &fetch_instruction(offs_t pc);
+	const instruction &fetch_instruction(offs_t pc, instruction &scratch);
+	bool icache_follows(u32 pc, u32 local, u32 length, u32 line_end, u32 block);
 	u32 decoded_slot(u32 addr) const;
 	void decoded_invalidate(u32 addr);
 	u16 fetch16(offs_t pc);
@@ -335,7 +336,7 @@ private:
 	// instructions decoded once, by halfword: the instruction ROM, then the
 	// instruction RAM; a length of 0 means not decoded yet
 	std::unique_ptr<instruction []> m_decoded;
-	instruction m_uncached;
+	instruction m_scratch;
 	memory_passthrough_handler m_iram_tap;
 
 	// the tag RAMs, for lookups

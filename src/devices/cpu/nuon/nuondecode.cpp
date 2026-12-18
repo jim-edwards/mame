@@ -38,41 +38,55 @@ constexpr u32 abs_base(u32 sel)
 
 // the instruction at pc.  Code is decoded once and kept until the memory it
 // came from is written.  Code outside the instruction ROM and RAM is in the
-// RAM by way of the instruction cache; it is kept, by where it sits in the
-// RAM, when it lies within one cache line, so that finding the line again
-// is all a later fetch needs.
-const nuon_mpe_device::instruction &nuon_mpe_device::fetch_instruction(offs_t pc)
+// RAM by way of the instruction cache; it is kept by where it starts in the
+// RAM, when the lines it spans follow one another there, so that finding
+// those lines again is all a later fetch needs.  An instruction that is not
+// kept is decoded into scratch.
+const nuon_mpe_device::instruction &nuon_mpe_device::fetch_instruction(offs_t pc, instruction &scratch)
 {
 	u32 local = pc;
-	u32 line_end = ~0U;
+	u32 line_end = ~0U, block = 0;
 	if (pc < IROM_BASE || pc >= IRAM_BASE + 0x100000)
 	{
 		cache_shape c;
 		if (!cache_shape_of(m_config[3], c))
 		{
-			decode(pc, m_uncached);
-			return m_uncached;
+			decode(pc, scratch);
+			return scratch;
 		}
 		local = icache_locate(pc);
-		line_end = (local & ~(c.block - 1)) + c.block;
+		block = c.block;
+		line_end = (local & ~(block - 1)) + block;
 	}
 
 	u32 const slot = decoded_slot(local);
 	if (slot == ~0U)
 	{
-		decode(pc, m_uncached);
-		return m_uncached;
+		decode(pc, scratch);
+		return scratch;
 	}
+	// finding the later lines can fill one, which forgets the instruction
 	instruction &insn = m_decoded[slot];
-	if (insn.length && local + insn.length <= line_end)
+	if (insn.length && icache_follows(pc, local, insn.length, line_end, block) && insn.length)
 		return insn;
-	decode(pc, m_uncached);
-	if (local + m_uncached.length <= line_end)
+	decode(pc, scratch);
+	if (icache_follows(pc, local, scratch.length, line_end, block))
 	{
-		insn = m_uncached;
+		insn = scratch;
 		return insn;
 	}
-	return m_uncached;
+	return scratch;
+}
+
+// whether every cache line after the first that the length bytes from pc
+// reach sits right after it in instruction RAM, finding each (and filling
+// it) as fetching does
+bool nuon_mpe_device::icache_follows(u32 pc, u32 local, u32 length, u32 line_end, u32 block)
+{
+	for (u32 next = line_end; next < local + length; next += block)
+		if (icache_locate(pc + (next - local)) != next)
+			return false;
+	return true;
 }
 
 // where the instruction decoded from a local address is kept, or ~0 when it

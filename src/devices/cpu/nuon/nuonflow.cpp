@@ -55,8 +55,8 @@ void nuon_mpe_device::execute_ecu(const unit_op &op, offs_t pc, u32 length)
 		if (!(op.mode & ECU_NOP_FORM))
 		{
 			instruction slot;
-			ret += decode(ret, slot);
-			ret += decode(ret, slot);
+			ret += fetch_instruction(ret, slot).length;
+			ret += fetch_instruction(ret, slot).length;
 		}
 		queue_write(REG_CTL + CTL_RZ, ret, PORT_RCU, 0);
 	}

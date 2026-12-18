@@ -522,6 +522,8 @@ bool nuon_mpe_device::comm_rx_visible()
 // commands finish in order, each when the bus has moved its data
 void nuon_mpe_device::dma_check()
 {
+	if (!m_dma_active[0] && !m_dma_active[1])
+		return;
 	attotime const now = executing() ? local_time() : machine().time();
 	for (int bus = 0; bus < 2; bus++)
 	{
@@ -567,6 +569,8 @@ void nuon_mpe_device::commit_writes(bool drain)
 	// results due this tick land, in the order they were made; two from
 	// different instructions through the MEM or MUL port collide.  When
 	// the MPE stops, everything still on its way lands.
+	if (m_writes.empty())
+		return;
 	u32 mem_serial = 0, mul_serial = 0;
 	bool mem_seen = false, mul_seen = false;
 	u32 excep = 0;
@@ -692,7 +696,7 @@ void nuon_mpe_device::step()
 		return;
 	}
 
-	instruction const &insn = fetch_instruction(pc);
+	instruction const &insn = fetch_instruction(pc, m_scratch);
 	u32 const length = insn.length;
 	if (insn.unknown)
 	{
