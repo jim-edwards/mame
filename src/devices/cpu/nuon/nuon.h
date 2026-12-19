@@ -117,7 +117,9 @@ private:
 		INT_COMMRECV = 1U << 4,
 		INT_COMMXMIT = 1U << 5,
 		INT_MDMADONE = 1U << 6,
+		INT_MDMAREADY = 1U << 7,
 		INT_ODMADONE = 1U << 8,
+		INT_ODMAREADY = 1U << 9,
 		IMASK_HW1 = 1U << 1,
 		IMASK_SW1 = 1U << 3,
 		IMASK_HW2 = 1U << 5,
@@ -337,6 +339,7 @@ private:
 	attotime m_comm_rx_at, m_comm_tx_until;   // when a packet arrives; when the one sent has gone
 	bool comm_rx_visible();
 	void dma_check();
+	void dma_ready(const attotime &now);
 
 	// instructions decoded once, by halfword: the instruction ROM, then the
 	// instruction RAM; a length of 0 means not decoded yet

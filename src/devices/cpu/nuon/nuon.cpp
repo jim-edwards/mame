@@ -39,6 +39,8 @@
     - the data cache's replacement order, and the timing of its misses to
       SDRAM, which differ from an N501's in nuon-probe's cache tests
     - the instruction ROM can only be read by DMA and instruction fetch
+    - the Main Bus DMA debug interrupts, mdmaotf and mdmafinish (intsrc
+      bits 17 and 19), which an N501's idle MPEs read set
 */
 
 #include "emu.h"
@@ -204,6 +206,8 @@ void nuon_mpe_device::reset_mpe()
 {
 	std::fill(std::begin(m_r), std::end(m_r), 0);
 	std::fill(std::begin(m_ctl), std::end(m_ctl), 0);
+	// both DMA controllers are ready for a command
+	m_int_level |= INT_MDMAREADY | INT_ODMAREADY;
 	m_ctl[CTL_INTSRC] = m_int_level;
 	m_ctl[CTL_EXCEPHALTEN] = 0x1fff;
 	m_writes.clear();
@@ -375,6 +379,7 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 		attotime const due = m_dma_request.isnull() ? now : m_dma_request(m_number, other, data & ~15U);
 		m_dma_due[other][(m_dma_head[other] + m_dma_active[other]) % DMA_QUEUE] = due;
 		m_dma_active[other]++;
+		dma_ready(now);
 		break;
 	}
 	case CTL_COMMCTL:
@@ -549,6 +554,16 @@ void nuon_mpe_device::dma_check()
 			m_ctl[CTL_INTSRC] |= bus ? INT_ODMADONE : INT_MDMADONE;
 		}
 	}
+	dma_ready(now);
+}
+
+// mdmaready and odmaready are held while a command pointer may be written
+// (an N501's idle MPEs read both set in intsrc); Iron Soldier 3's video
+// player starts its Other Bus transfers from odmaready
+void nuon_mpe_device::dma_ready(const attotime &now)
+{
+	set_interrupt_level(INT_MDMAREADY, !dma_pending(0, now));
+	set_interrupt_level(INT_ODMAREADY, !dma_pending(1, now));
 }
 
 bool nuon_mpe_device::dma_fits(u32 addr) const
