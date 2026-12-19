@@ -211,6 +211,8 @@ private:
 
 	static constexpr u16 REG_CTL = 32;
 	static constexpr u32 COMM_PACKET_TICKS = 5;
+	// ticks the DMA controller takes to accept a command (pending meanwhile)
+	static constexpr u32 DMA_TAKE_TICKS = 8;
 	static constexpr u32 COMM_REFUSED_TICKS = 3;
 
 	void local_map(address_map &map) ATTR_COLD;
@@ -309,12 +311,15 @@ private:
 	comm_send_delegate m_comm_send;
 
 	// DMA, per bus (0 Main, 1 Other): commands accepted and not done, and
-	// when each finishes, oldest first
+	// when each finishes, oldest first; until when the last one written is
+	// still being taken
 	static constexpr unsigned DMA_QUEUE = 16;
 	dma_request_delegate m_dma_request;
 	u8 m_dma_active[2];
 	u8 m_dma_head[2];
 	attotime m_dma_due[2][DMA_QUEUE];
+	attotime m_dma_taking[2];
+	bool dma_pending(int bus, const attotime &now) const;
 
 	// the buses and the data cache's store miss waiting to land
 	bus_read_delegate m_bus_read;

@@ -167,6 +167,7 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_dma_active));
 	save_item(NAME(m_dma_head));
 	save_item(NAME(m_dma_due));
+	save_item(NAME(m_dma_taking));
 	save_item(NAME(m_dc_store_pending));
 	save_item(NAME(m_dc_store_due));
 	save_item(NAME(m_dc_store_addr));
@@ -220,6 +221,7 @@ void nuon_mpe_device::reset_mpe()
 	m_comm_rx_at = m_comm_tx_until = attotime::zero;
 	m_dma_active[0] = m_dma_active[1] = 0;
 	m_dma_head[0] = m_dma_head[1] = 0;
+	m_dma_taking[0] = m_dma_taking[1] = attotime::zero;
 	m_dc_store_pending = false;
 	m_dc_store_due = 0;
 	m_stall = 0;
@@ -257,10 +259,13 @@ u32 nuon_mpe_device::ctl_read(u16 slot)
 		return m_ctl[CTL_INTEN1];
 	case CTL_MDMACTL:
 	case CTL_ODMACTL:
-		// priority, and the commands still active (the command is taken at
-		// once, so nothing is ever pending)
+	{
+		// priority, pending, and the commands still active
 		dma_check();
-		return (m_ctl[slot] & 0x60) | std::min<u8>(m_dma_active[slot == CTL_ODMACTL], 15);
+		int const bus = slot == CTL_ODMACTL;
+		attotime const now = executing() ? local_time() : machine().time();
+		return (m_ctl[slot] & 0x60) | (dma_pending(bus, now) ? 0x10 : 0) | m_dma_active[bus];
+	}
 	case CTL_COMMCTL:
 		return (comm_rx_visible() ? 0x80000000 : 0) | (m_comm_rx_source << 16) | (m_comm_tx_full ? 0x8000 : 0)
 				| (m_comm_tx_failed ? 0x4000 : 0) | m_commctl;
@@ -359,12 +364,14 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 	{
 		bool const other = slot == CTL_ODMACPTR;
 		m_ctl[slot] = data;
-		if (m_dma_active[other] == DMA_QUEUE)
+		dma_check();
+		attotime const now = executing() ? local_time() : machine().time();
+		if (dma_pending(other, now))
 		{
-			LOG("DMA queue full; command at %08x dropped\n", data);
+			LOG("DMA command at %08x written while pending; dropped\n", data);
 			break;
 		}
-		attotime const now = executing() ? local_time() : machine().time();
+		m_dma_taking[other] = now + clocks_to_attotime(DMA_TAKE_TICKS);
 		attotime const due = m_dma_request.isnull() ? now : m_dma_request(m_number, other, data & ~15U);
 		m_dma_due[other][(m_dma_head[other] + m_dma_active[other]) % DMA_QUEUE] = due;
 		m_dma_active[other]++;
@@ -517,6 +524,14 @@ bool nuon_mpe_device::comm_rx_visible()
 		m_ctl[CTL_INTSRC] |= INT_COMMRECV;
 	}
 	return true;
+}
+
+// a command pointer must not be written while the controller is taking
+// the last command, or while as many commands as it holds are active: five
+// on the Main Bus, two on the Other Bus
+bool nuon_mpe_device::dma_pending(int bus, const attotime &now) const
+{
+	return now < m_dma_taking[bus] || m_dma_active[bus] >= (bus ? 2 : 5);
 }
 
 // commands finish in order, each when the bus has moved its data

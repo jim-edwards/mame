@@ -52,6 +52,13 @@
     lengths, presumably with what else is on the bus; the fits leave
     those outliers out.
 
+    mdmactl and odmactl count the commands taken and not finished (bits
+    3-0) and say when the pointer must not be written (pending, bit 4).
+    On an N501 pending is set for about 8 ticks after each write, while the
+    controller takes the command, and while the Main Bus has five commands
+    active or the Other Bus two.  Ballistic's picture decoders write
+    commands as fast as pending allows.
+
     TODO:
     - contention from video and the other units on the buses
     - pixel transfer timing: costed as a linear one moving as many longs
