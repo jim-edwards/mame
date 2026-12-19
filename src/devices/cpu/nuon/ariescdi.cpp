@@ -10,8 +10,8 @@
 
     An MPE drives it with the packet's info byte:
       80  read the configuration back (answered with info 80)
-      90  write the configuration, from the first long; this is answered
-          as well, as the N501's HAL waits for an answer
+      90  write the configuration, from the first long; answered here as
+          a read is, though an N501 does not answer it (see TODO)
       a0  read or write a register: the first long has the register in
           bits 0-15 and bit 31 set for a write, the second the value; a
           read is answered with the value in the first long (info 80)
@@ -40,6 +40,12 @@
     byte n of it is the first of a sector.
 
     TODO:
+    - configuration writes: an N501 never answers them (tested with the
+      player's own values, with and without reset and enable), but without
+      the answer the player's CSS sector reads at start-up take another
+      path and it stops at "Loading"; the unread answers also fill MPE 3's
+      BIOS receive queue (four packets), which then drops other packets
+      (Merlin Racing and Space Invaders XL wait forever for one)
     - CSS: the key registers (1, 2, 6, 7) and commands, and descrambling
     - the elementary stream and transport stream modes, alignment, errors
     - the FIFO's size, and the bus's timing
@@ -229,7 +235,7 @@ bool nuon_aries2_device::cdi_command(u8 from, const u32 *packet, u8 info)
 		m_cdi_config = packet[0];
 		if (BIT(m_cdi_config, CONFIG_RESET))
 			cdi_clear();
-		// answered like a read: the HAL waits for an answer before it goes on
+		// answered like a read, unlike on an N501 (see TODO)
 		return comm_answer(from, COMM_CODED_DATA, m_cdi_config, 0, 0x80);
 
 	case 0xa0:
