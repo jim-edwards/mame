@@ -632,8 +632,11 @@ void nuon_mpe_device::commit_writes(bool drain)
 			m_r[it->reg] = (m_r[it->reg] & ~it->mask) | (it->value & it->mask);
 		else
 		{
+			// cf0 and cf1 follow the coprocessor, whatever is loaded into cc (an
+			// interrupt handler's pop of cc must not undo the BDU's flags)
+			u32 const mask = it->reg == REG_CTL + CTL_CC ? it->mask & ~(CC_CF0 | CC_CF1) : it->mask;
 			u32 &r = m_ctl[it->reg - REG_CTL];
-			r = (r & ~it->mask) | (it->value & it->mask);
+			r = (r & ~mask) | (it->value & mask);
 		}
 	}
 	m_writes.erase(out, m_writes.end());
