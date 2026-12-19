@@ -10,8 +10,8 @@
 
     An MPE drives it with the packet's info byte:
       80  read the configuration back (answered with info 80)
-      90  write the configuration, from the first long; answered here as
-          a read is, though an N501 does not answer it (see TODO)
+      90  write the configuration, from the first long (not answered, as
+          measured on an N501)
       a0  read or write a register: the first long has the register in
           bits 0-15 and bit 31 set for a write, the second the value; a
           read is answered with the value in the first long (info 80)
@@ -25,7 +25,7 @@
     Between the pins and the packing sits a section for DVD drives, with
     these registers:
       0  the sector wanted (24 bits)
-      3  the command: 1 halt, 2 read sectors
+      3  the command: 1 halt, 2 read sectors, 4-6 CSS keys (below)
       4  control: bit 2 go on reading after the first sector, bit 3 pass
          every sector, bit 7 drop each sector's 12-byte header (bits 0, 1,
          4-6 are for CSS)
@@ -39,14 +39,16 @@
     In a program stream the info byte of each packet is 00, or 2n when
     byte n of it is the first of a sector.
 
+    The CSS section's key commands (4 gITDK, 5 gIMDK, 6 gIMK) answer with
+    a 40-bit key, in bits 0-23 of the first long and 0-15 of the second,
+    and leave it in registers 6 and 7.  At start-up the player reads the
+    control data zone of every disc and asks for a key with gIMK, and waits
+    for the answer.
+
     TODO:
-    - configuration writes: an N501 never answers them (tested with the
-      player's own values, with and without reset and enable), but without
-      the answer the player's CSS sector reads at start-up take another
-      path and it stops at "Loading"; the unread answers also fill MPE 3's
-      BIOS receive queue (four packets), which then drops other packets
-      (Merlin Racing and Space Invaders XL wait forever for one)
-    - CSS: the key registers (1, 2, 6, 7) and commands, and descrambling
+    - CSS: the keys themselves (the player's master keys are not known;
+      the key commands answer zero), the key input registers (1, 2) and
+      descrambling
     - the elementary stream and transport stream modes, alignment, errors
     - the FIFO's size, and the bus's timing
 */
@@ -67,6 +69,8 @@ enum : u32
 	CDI_COMMAND = 3,
 	CDI_CONTROL = 4,
 	CDI_STATUS = 5,
+	CDI_KEY_OUT_LOW = 6,
+	CDI_KEY_OUT_HIGH = 7,
 	CDI_POST_FILTER = 8,
 	CDI_FULL_MARGIN = 9
 };
@@ -74,6 +78,8 @@ enum : u32
 // CDI_COMMAND
 constexpr u32 COMMAND_HALT = 1;
 constexpr u32 COMMAND_READ = 2;
+constexpr u32 COMMAND_KEY_FIRST = 4; // gITDK, gIMDK, gIMK
+constexpr u32 COMMAND_KEY_LAST = 6;
 
 // CDI_CONTROL
 constexpr int CONTROL_CONTINUOUS = 2;
@@ -235,8 +241,7 @@ bool nuon_aries2_device::cdi_command(u8 from, const u32 *packet, u8 info)
 		m_cdi_config = packet[0];
 		if (BIT(m_cdi_config, CONFIG_RESET))
 			cdi_clear();
-		// answered like a read, unlike on an N501 (see TODO)
-		return comm_answer(from, COMM_CODED_DATA, m_cdi_config, 0, 0x80);
+		return true;
 
 	case 0xa0:
 	{
@@ -251,6 +256,13 @@ bool nuon_aries2_device::cdi_command(u8 from, const u32 *packet, u8 info)
 		m_cdi_reg[reg] = packet[1] & 0xffffff;
 		if (reg == CDI_COMMAND || (reg == CDI_CONTROL && BIT(packet[1], 0)))
 			m_cdi_passing = false;
+		if (reg == CDI_COMMAND && m_cdi_reg[reg] >= COMMAND_KEY_FIRST && m_cdi_reg[reg] <= COMMAND_KEY_LAST)
+		{
+			// a key the CSS section works out with its LFSRs, from the
+			// player's master keys, which are not known: zero for now
+			m_cdi_reg[CDI_KEY_OUT_LOW] = m_cdi_reg[CDI_KEY_OUT_HIGH] = 0;
+			return comm_answer(from, COMM_CODED_DATA, m_cdi_reg[CDI_KEY_OUT_LOW], m_cdi_reg[CDI_KEY_OUT_HIGH], 0x80);
+		}
 		return true;
 	}
 
