@@ -11,14 +11,24 @@
     bit, the command or data flag, and the 32 bits.  A device may answer
     with 34 bits, which land in the receive register; no answer reads as
     a null one.  With commSend set, words received go to an MPE over the
-    Communication Bus instead, the port's number (0 or 1) in the first
-    long, offered again until the MPE takes them.
+    Communication Bus instead, the port's number (1 or 2) in the first
+    long with bit 25 set, offered again until the MPE takes them.
+
+    The answer is there 86 bus clocks after the command goes out: on an
+    N501 with 1 microsecond bus clocks, a Logitech gamepad's answers to
+    port 2's polls came 87 microseconds after the MPE's write, forwarding
+    included (an adapter built on an RP2040 took 105).  The time matters:
+    when the BIOS starts a program it polls the controllers, clears MPE
+    3's interrupts 97.6 microseconds later and then empties its receive
+    buffer, and an answer arriving between the two leaves the receive
+    interrupt set with nothing to receive.  A word written to port 2 alone
+    waits for port 1, as on an N501.
 
     The bus clock's half period is preScale system clocks.
 
     TODO:
-    - the timing of the answer, and of the reset and reframe sequences,
-      measured
+    - answer times that depend on the device, and the timing of the reset
+      and reframe sequences, measured
 */
 
 #include "emu.h"
@@ -46,8 +56,11 @@ constexpr u32 STAT_SHARED = (1U << 24) | (0x7fU << 16) | 0xfff; // commSend, com
 constexpr u8 COMM_MISC_IO = 0x45;
 
 // a packet out, the device's time to answer and its packet back, in bus
-// clocks
-constexpr u32 CTRL_EXCHANGE_BITS = 34 + 30 + 34;
+// clocks (measured with a Logitech gamepad)
+constexpr u32 CTRL_EXCHANGE_BITS = 34 + 18 + 34;
+
+// set in the first long of every answer an N501 forwards
+constexpr u32 CTRL_FORWARD_FLAG = 1U << 25;
 
 // ticks before a word refused by its MPE is offered again
 constexpr u32 CTRL_FORWARD_RETRY = 16;
@@ -142,7 +155,7 @@ TIMER_CALLBACK_MEMBER(nuon_aries2_device::ctrl_forward)
 			m_ctrl_flags[port] &= ~STAT_RX_FULL;
 			continue;
 		}
-		u32 const packet[4] = { u32(port + 1), m_ctrl_rx[port], 0, 0 };
+		u32 const packet[4] = { CTRL_FORWARD_FLAG | u32(port + 1), m_ctrl_rx[port], 0, 0 };
 		if (!m_mpe[target]->comm_receive(COMM_MISC_IO, packet, 0, machine().time()))
 		{
 			m_ctrl_forward_timer->adjust(attotime::from_ticks(CTRL_FORWARD_RETRY, clock() / 2));
