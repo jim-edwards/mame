@@ -938,13 +938,14 @@ void n5xx_state::buffer_sector()
 }
 
 // A DVD's track spirals out from radius 24mm, where the data zone starts at
-// sector 30000, 0.74um a turn; a sector is 5.15mm of track.
+// sector 30000, 0.74um a turn; a sector is 5.15mm of track.  A jump moves the
+// pickup by whole turns, and lands where the spiral is at the new radius.
 void n5xx_state::track_jump(int tracks)
 {
 	constexpr double R0 = 24.0, PITCH = 0.74e-3, SECTOR = 5.1455;
 	double const r = std::sqrt(std::max(R0 * R0 + (double(m_psn) - 0x30000) * PITCH * SECTOR / std::numbers::pi, 1.0));
-	double const per_turn = 2.0 * std::numbers::pi * r / SECTOR;
-	int64_t const psn = int64_t(m_psn) + int64_t(tracks * per_turn);
+	double const to = std::max(r + tracks * PITCH, 1.0);
+	int64_t const psn = 0x30000 + int64_t(std::floor((to * to - R0 * R0) * std::numbers::pi / (PITCH * SECTOR)));
 	m_psn = uint32_t(std::clamp<int64_t>(psn, 0x20000, 0x26054f));
 	LOG("track jump %d to sector %x\n", tracks, m_psn);
 }
@@ -1116,9 +1117,10 @@ void n5xx_state::sic1_servo_command(uint8_t command, uint16_t data)
 
 	case 0x05:
 	{
-		// a jump: bits 0-9 the count, bit 15 set for inwards; bits 13-14 are
-		// 10 for a sled move, 8 tracks a count
-		int const tracks = (data & 0x3ff) * (BIT(data, 13, 2) == 2 ? 8 : 1);
+		// a jump: bits 0-10 the count, bit 15 set for inwards; bits 13-14 are
+		// 10 for a sled move, 8 tracks a count (Freefall's seek from 77596
+		// to 30111, 8774 tracks in, is c44b: 1099 counts)
+		int const tracks = (data & 0x7ff) * (BIT(data, 13, 2) == 2 ? 8 : 1);
 		track_jump(BIT(data, 15) ? -tracks : tracks);
 		break;
 	}
