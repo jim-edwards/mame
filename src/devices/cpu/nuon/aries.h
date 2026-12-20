@@ -116,6 +116,9 @@ private:
 	u32 video_pixel(const video_channel &c, u32 mx, u32 my, bool overlay);
 	TIMER_CALLBACK_MEMBER(video_beam);
 	void start_video_beam();
+	TIMER_CALLBACK_MEMBER(sub_field_end);
+	void start_sub_field();
+	void sub_decode(int field);
 	u32 video_hlen();
 	u32 video_vlen();
 	u32 &vdg(u32 reg) { return m_io[0][reg & (IO_REGS - 1)]; }
@@ -223,6 +226,9 @@ private:
 	u32 m_io_packed[IO_UNITS][64];   // four-at-a-time writes, by number
 	emu_timer *m_system_timer[3];
 	emu_timer *m_video_beam;
+	emu_timer *m_sub_field_timer;
+	bitmap_ind32 m_sub_picture; // the last field of each kind the
+	                            // sub-picture unit showed, as VDG pixels
 
 	ctrl_exchange_delegate m_ctrl_exchange;
 	ctrl_reset_delegate m_ctrl_reset;

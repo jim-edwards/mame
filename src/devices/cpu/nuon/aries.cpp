@@ -192,6 +192,8 @@ void nuon_aries2_device::device_start()
 	for (auto &t : m_system_timer)
 		t = timer_alloc(FUNC(nuon_aries2_device::system_timer), this);
 	m_video_beam = timer_alloc(FUNC(nuon_aries2_device::video_beam), this);
+	m_sub_field_timer = timer_alloc(FUNC(nuon_aries2_device::sub_field_end), this);
+	m_sub_picture.allocate(720, 576);
 
 	m_ctrl_exchange.resolve();
 	m_ctrl_reset.resolve();
@@ -222,6 +224,10 @@ void nuon_aries2_device::device_reset()
 	for (auto &t : m_system_timer)
 		t->adjust(attotime::never);
 	m_video_beam->adjust(attotime::never);
+	// the sub-picture unit starts held in reset (subDebug_2 bit 0)
+	vdg(0x348) = 1;
+	m_sub_picture.fill(0xff);
+	start_sub_field();
 	std::fill(std::begin(m_other_bus_free), std::end(m_other_bus_free), attotime::zero);
 
 	m_ctrl_timer->adjust(attotime::never);
