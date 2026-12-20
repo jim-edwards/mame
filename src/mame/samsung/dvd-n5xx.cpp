@@ -1117,10 +1117,13 @@ void n5xx_state::sic1_servo_command(uint8_t command, uint16_t data)
 
 	case 0x05:
 	{
-		// a jump: bits 0-10 the count, bit 15 set for inwards; bits 13-14 are
-		// 10 for a sled move, 8 tracks a count (Freefall's seek from 77596
-		// to 30111, 8774 tracks in, is c44b: 1099 counts)
-		int const tracks = (data & 0x7ff) * (BIT(data, 13, 2) == 2 ? 8 : 1);
+		// a jump (the data sheet's JMPcmd): bit 15 set for inwards, bits
+		// 13-14 the type, 10 for a sled move of 8 tracks a count, and the
+		// count in bits 0-12 (Freefall's seek from 77596 to 30111, 8774
+		// tracks in, is c44b: 1099 counts; Iron Soldier 3's from e18df to
+		// 301dd, about 19100, is c95e: 2398).  Type 11 repeats one-track
+		// jumps at the rate in bits 10-12, not emulated
+		int const tracks = BIT(data, 0, 13) * (BIT(data, 13, 2) == 2 ? 8 : 1);
 		track_jump(BIT(data, 15) ? -tracks : tracks);
 		break;
 	}
