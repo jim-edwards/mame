@@ -175,8 +175,15 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_dc_store_addr));
 	save_item(NAME(m_dc_store_data));
 	save_item(NAME(m_dc_store_bytes));
-	// TODO: the pending writes are not saved; a state saved between a load
-	// and the tick its result lands loses the result
+	m_saved_write_count = 0;
+	save_item(STRUCT_MEMBER(m_saved_writes, reg));
+	save_item(STRUCT_MEMBER(m_saved_writes, port));
+	save_item(STRUCT_MEMBER(m_saved_writes, due));
+	save_item(STRUCT_MEMBER(m_saved_writes, serial));
+	save_item(STRUCT_MEMBER(m_saved_writes, value));
+	save_item(STRUCT_MEMBER(m_saved_writes, mask));
+	save_item(STRUCT_MEMBER(m_saved_writes, excep));
+	save_item(NAME(m_saved_write_count));
 
 	m_dtags = m_tag_size ? static_cast<u32 const *>(space(AS_PROGRAM).get_read_ptr(0x20400000)) : nullptr;
 	m_itags = m_tag_size ? static_cast<u32 const *>(space(AS_PROGRAM).get_read_ptr(0x20480000)) : nullptr;
@@ -189,8 +196,18 @@ void nuon_mpe_device::device_start()
 				[this] (offs_t offset, u32 &data, u32 mem_mask) { decoded_invalidate(offset); });
 }
 
+// results still on their way to the registers go in the state
+void nuon_mpe_device::device_pre_save()
+{
+	if (m_writes.size() > SAVED_WRITES)
+		logerror("%u pending writes, only %u saved\n", unsigned(m_writes.size()), SAVED_WRITES);
+	m_saved_write_count = std::min<size_t>(m_writes.size(), SAVED_WRITES);
+	std::copy_n(m_writes.begin(), m_saved_write_count, m_saved_writes);
+}
+
 void nuon_mpe_device::device_post_load()
 {
+	m_writes.assign(m_saved_writes, m_saved_writes + m_saved_write_count);
 	// the instruction RAM came back without passing the tap
 	for (u32 i = 0; i < (m_irom_size + m_iram_size) / 2; i++)
 		m_decoded[i].length = 0;

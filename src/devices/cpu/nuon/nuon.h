@@ -79,6 +79,7 @@ protected:
 	virtual void device_resolve_objects() override ATTR_COLD;
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
+	virtual void device_pre_save() override ATTR_COLD;
 	virtual void device_post_load() override ATTR_COLD;
 
 	// device_execute_interface implementation
@@ -352,6 +353,9 @@ private:
 	u32 const *m_itags;
 
 	std::vector<pending_write> m_writes;
+	static constexpr unsigned SAVED_WRITES = 32; // as many as a state keeps
+	pending_write m_saved_writes[SAVED_WRITES];
+	u8 m_saved_write_count;
 	u32 m_serial;
 	u32 m_unknown_pc;   // the last unknown instruction logged
 
