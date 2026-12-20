@@ -227,6 +227,7 @@ void nuon_aries2_device::device_reset()
 	// the sub-picture unit starts held in reset (subDebug_2 bit 0)
 	vdg(0x348) = 1;
 	m_sub_picture.fill(0xff);
+	std::fill(&m_main_line_time[0][0], &m_main_line_time[0][0] + std::size(m_main_line_time) * std::size(m_main_line_time[0]), attotime::never);
 	start_sub_field();
 	std::fill(std::begin(m_other_bus_free), std::end(m_other_bus_free), attotime::zero);
 

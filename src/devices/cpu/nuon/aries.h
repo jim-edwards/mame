@@ -119,6 +119,7 @@ private:
 	TIMER_CALLBACK_MEMBER(sub_field_end);
 	void start_sub_field();
 	void sub_decode(int field);
+	void main_line_write(u32 data);
 	u32 video_hlen();
 	u32 video_vlen();
 	u32 &vdg(u32 reg) { return m_io[0][reg & (IO_REGS - 1)]; }
@@ -229,6 +230,8 @@ private:
 	emu_timer *m_sub_field_timer;
 	bitmap_ind32 m_sub_picture; // the last field of each kind the
 	                            // sub-picture unit showed, as VDG pixels
+	u16 m_main_line[2][320];    // the map line software gave each line
+	attotime m_main_line_time[2][320]; // of each field, and when
 
 	ctrl_exchange_delegate m_ctrl_exchange;
 	ctrl_reset_delegate m_ctrl_reset;

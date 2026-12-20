@@ -137,7 +137,7 @@ constexpr u32 CTRL_MAIN_MODE = 0, CTRL_MAIN_ON = 7, CTRL_OVERLAY_ON = 15, CTRL_O
 // in an MPE's pixel DMA), and the vertical step (1.14, bit 0 a flag); the
 // bits of register 9 are as the N501's BIOS sets them for maps of each
 // kind and type
-constexpr u32 CHANNEL_BASE = 0x0, CHANNEL_CHROMA = 0x2, CHANNEL_COLUMNS = 0x8, CHANNEL_FIELD = 0x9, CHANNEL_START = 0xb, CHANNEL_VSTEP = 0xd;
+constexpr u32 CHANNEL_BASE = 0x0, CHANNEL_CHROMA = 0x2, CHANNEL_COLUMNS = 0x8, CHANNEL_FIELD = 0x9, CHANNEL_LINE = 0xa, CHANNEL_START = 0xb, CHANNEL_VSTEP = 0xd;
 constexpr int CHANNEL_TYPE = 7;
 
 // where the picture starts: the tick of a line and the line of a field the
@@ -420,8 +420,28 @@ bool nuon_aries2_device::dmac_command(u32 command, u32 &result)
 	{
 		LOGVIDEO("DMA controller channel %d register %x = %06x\n", BIT(command, 28, 2), BIT(command, 24, 4), data);
 		m_dmac_channel[BIT(command, 28, 2)][BIT(command, 24, 4)] = data;
+		if (BIT(command, 28, 2) == 0 && BIT(command, 24, 4) == CHANNEL_LINE)
+			main_line_write(data);
 	}
 	return false;
+}
+
+// The N501's player can steer the main channel's fetch a line at a time:
+// in each line it writes register a, bits 23-12 the map line the next line
+// shows (it does so for a DVD-Video test disc made with ffmpeg and
+// dvdauthor, giving the frame's lines in turn to the two fields).  Each
+// such line is kept for a frame.
+void nuon_aries2_device::main_line_write(u32 data)
+{
+	u32 const vlen = video_vlen(), half = (vlen + 1) / 2;
+	u32 const vcount = (machine().time().as_ticks(clock() / 2) / video_hlen()) % vlen;
+	u32 const field = vcount >= half;
+	u32 const line = vcount - (field ? half : 0) + 1;
+	if (line < std::size(m_main_line[0]))
+	{
+		m_main_line[field][line] = BIT(data, 12, 12);
+		m_main_line_time[field][line] = machine().time();
+	}
 }
 
 // BT.601, video levels
@@ -445,6 +465,7 @@ struct nuon_aries2_device::video_channel
 	u32 base = 0, xsize = 0;  // the map: base address, width in 8 pixels
 	int x0 = 0, x1 = 0;       // the window: first pixel and the one after
 	int y0 = 0, y1 = 0;       // and first and last line, both fields
+	u32 vstart = 0;           // the first line of a field
 	u32 hstep = 0x800;        // map pixels to a screen pixel, 3.11
 	u32 vlines = 1;           // map lines a field line moves on: 2 when
 	u32 vstep = 0x4000;       // the fields are interleaved, then scaled
@@ -517,7 +538,8 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
 	c.xsize = BIT(dmac[CHANNEL_COLUMNS], 0, 10) * tile_width * (c.cluster ? 2 : 1) / 8;
 	c.x0 = (int(vdg(overlay ? OVERLAY_HSTART : MAIN_HSTART)) - int(ACTIVE_HSTART)) / 4;
 	c.x1 = (int(vdg(overlay ? OVERLAY_HEND : MAIN_HEND)) - int(ACTIVE_HSTART)) / 4;
-	c.y0 = (int(vdg(overlay ? OVERLAY_VSTART : MAIN_VSTART)) - int(ACTIVE_VSTART)) * 2;
+	c.vstart = vdg(overlay ? OVERLAY_VSTART : MAIN_VSTART);
+	c.y0 = (int(c.vstart) - int(ACTIVE_VSTART)) * 2;
 	c.y1 = (int(vdg(overlay ? OVERLAY_VEND : MAIN_VEND)) - int(ACTIVE_VSTART)) * 2 + 1;
 	// a map of whole frames, fetched a field at a time, moves on two lines
 	// for each line of a field (the software sets 2 in register 9, and
@@ -599,6 +621,7 @@ u32 nuon_aries2_device::screen_update(screen_device &screen, bitmap_rgb32 &bitma
 		}
 	};
 	bitmap.fill(ycrcb_to_rgb(vdg(VID_BORDER) << 8), cliprect);
+	attotime const frame = attotime::from_ticks(u64(video_hlen()) * video_vlen(), clock() / 2);
 	for (int overlay = 0; overlay < 2; overlay++)
 	{
 		// the sub-picture goes between the main channel and the overlay
@@ -617,7 +640,11 @@ u32 nuon_aries2_device::screen_update(screen_device &screen, bitmap_rgb32 &bitma
 			u32 *const dest = &bitmap.pix(y);
 			// both fields at once: the line of the field, and the field
 			u32 const line = (y - c.y0) >> 1, field = (y - c.y0) & 1;
-			u32 const my = u32(u64(line) * c.vlines * c.vstep / 0x4000) + (c.vlines > 1 ? field : 0);
+			u32 my = u32(u64(line) * c.vlines * c.vstep / 0x4000) + (c.vlines > 1 ? field : 0);
+			u32 const vline = c.vstart + line;
+			if (!overlay && vline < std::size(m_main_line[0]) && !m_main_line_time[field][vline].is_never()
+					&& m_main_line_time[field][vline] + frame > machine().time())
+				my = m_main_line[field][vline];
 			for (int x = left; x <= right; x++)
 			{
 				u32 const mx = (c.hfirst + (x - c.x0) * c.hstep) >> 11;
