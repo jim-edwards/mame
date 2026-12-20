@@ -55,17 +55,43 @@
     The player sets the registers for each field during that field, so
     each field is drawn when it ends.
 
+    A channel's fetch starts each field at the map line in register a
+    (bits 23-12) and a fraction in register c (1.14); each line of the
+    field adds the step in register d, and each whole line the sum passes
+    moves the fetch on register 9's bits 21-20 map lines.  The N501's
+    BIOS starts a field map's first field at 0 and its second at 1/2, and
+    each field of a frame map at 1/2, from its own line.  The vertical
+    filter (register 8 bits 15-13) mixes the line with the map lines
+    around it: none (0), the 2-tap filter (2: a linear mix with the next
+    map line by the fraction), or the 4-tap filter (7).  On an N501 (shown
+    through a video capture) the 2-tap filter mixes a frame map's lines
+    with the next frame line, half each, and the 4-tap filter at fraction
+    0 takes about 3/16, 10/16 and 3/16 of the lines before, at and after;
+    at 1/2 it was seen to take half of each of the two lines, and between
+    the two it is taken to move from one to the other.  Registers a and c
+    are taken for each field as its first line starts; the others as they
+    are when the picture is drawn, so that both fields show the map the
+    software gave last (it may be drawing into the one before).
+
     Main channel modes 16-19 show a decoded MPEG frame (see ariesmcu.cpp):
     a map of Y, a byte a pixel, from register 0, and a map of Cr and Cb
     pairs at half the resolution each way from register 2, both with lines
     of register 8 bits 9-0 times 16 bytes.  Modes 18 and 19 are for
     interlaced pictures, whose chroma lines alternate between the fields.
+    Modes 16 and 18 show each line with the nearest chroma line (of its own
+    field in mode 18); modes 17 and 19 mix the two nearest, as the manual
+    gives them (for mode 19, the approximation it describes, which weighs
+    every chroma line the same).
 
     TODO:
-    - the triple and double buffer modes (4 to 8), MPEG chroma
-      interpolation (modes 17 and 19) and MPEG-1 doubling (mode 20)
-    - which line each field starts at (the software's own choices are
-      assumed), the fetch length and offsets, filtering
+    - the triple and double buffer modes (4 to 8; the BIOS shows those
+      pixel types in mode 1, so the map's pixel type would choose them
+      too) and MPEG-1 doubling (mode 20)
+    - the 4-tap vertical filter's coefficients at other fractions, and
+      any taps it has that take away (they would not show in a capture)
+    - the horizontal filter (pixHscale bit 31 clear): its coefficients
+      are not known
+    - the fetch length and offsets
     - the sub-picture unit: vidLeftEdge (the change pixels are taken to
       count from the picture's left edge), more than one highlight band
       in a field, the FIFO registers
@@ -137,7 +163,7 @@ constexpr u32 CTRL_MAIN_MODE = 0, CTRL_MAIN_ON = 7, CTRL_OVERLAY_ON = 15, CTRL_O
 // in an MPE's pixel DMA), and the vertical step (1.14, bit 0 a flag); the
 // bits of register 9 are as the N501's BIOS sets them for maps of each
 // kind and type
-constexpr u32 CHANNEL_BASE = 0x0, CHANNEL_CHROMA = 0x2, CHANNEL_COLUMNS = 0x8, CHANNEL_FIELD = 0x9, CHANNEL_LINE = 0xa, CHANNEL_START = 0xb, CHANNEL_VSTEP = 0xd;
+constexpr u32 CHANNEL_BASE = 0x0, CHANNEL_CHROMA = 0x2, CHANNEL_COLUMNS = 0x8, CHANNEL_FIELD = 0x9, CHANNEL_LINE = 0xa, CHANNEL_START = 0xb, CHANNEL_VFRAC = 0xc, CHANNEL_VSTEP = 0xd;
 constexpr int CHANNEL_TYPE = 7;
 
 // where the picture starts: the tick of a line and the line of a field the
@@ -265,6 +291,33 @@ void nuon_aries2_device::start_sub_field()
 		field ^= 1;
 	}
 	m_sub_field_timer->adjust(attotime::from_ticks(next, tick_rate) - machine().time(), field);
+}
+
+// Where the main and overlay channels' fetches start (registers a and c)
+// is taken for a field as the line before the main channel's first starts
+// (the N501's BIOS sets them some lines before that, in each field).  It
+// is taken when next needed: before a write to them, and before a picture
+// is drawn.
+void nuon_aries2_device::field_fetch()
+{
+	u64 const hlen = video_hlen(), vlen = video_vlen(), frame = hlen * vlen;
+	u64 const now = machine().time().as_ticks(clock() / 2);
+	u64 const half = (vlen + 1) / 2 * hlen;
+	u64 const line = (std::max<u32>(vdg(MAIN_VSTART), 1) - 1) * hlen;
+	for (int field = 0; field < 2; field++)
+	{
+		// the last time this field's registers were taken
+		u64 t = now - now % frame + (field ? half : 0) + line;
+		if (t > now)
+			t = t >= frame ? t - frame : 0;
+		if (t > m_field_fetched)
+			for (int channel = 0; channel < 2; channel++)
+			{
+				m_field_start[field][channel][0] = m_dmac_channel[channel][CHANNEL_LINE];
+				m_field_start[field][channel][1] = m_dmac_channel[channel][CHANNEL_VFRAC];
+			}
+	}
+	m_field_fetched = now;
 }
 
 TIMER_CALLBACK_MEMBER(nuon_aries2_device::sub_field_end)
@@ -419,6 +472,7 @@ bool nuon_aries2_device::dmac_command(u32 command, u32 &result)
 	else
 	{
 		LOGVIDEO("DMA controller channel %d register %x = %06x\n", BIT(command, 28, 2), BIT(command, 24, 4), data);
+		field_fetch();
 		m_dmac_channel[BIT(command, 28, 2)][BIT(command, 24, 4)] = data;
 		if (BIT(command, 28, 2) == 0 && BIT(command, 24, 4) == CHANNEL_LINE)
 			main_line_write(data);
@@ -469,6 +523,9 @@ struct nuon_aries2_device::video_channel
 	u32 hstep = 0x800;        // map pixels to a screen pixel, 3.11
 	u32 vlines = 1;           // map lines a field line moves on: 2 when
 	u32 vstep = 0x4000;       // the fields are interleaved, then scaled
+	u32 vline = 0;            // the field's first map line and the
+	u32 vfrac = 0;            // fraction it starts at, 1.14
+	int taps = 1;             // the vertical filter: 1 (none), 2 or 4
 	u32 hfirst = 0;           // the first pixel's position, 2.11
 	u32 clut_high = 0;        // the upper bits of a 4-bit pixel's color
 	u8 alpha16 = 0;           // a 16-bit overlay's transparency
@@ -476,9 +533,10 @@ struct nuon_aries2_device::video_channel
 	u32 chroma = 0;           // half resolution, in raster maps of
 	u32 stride = 0;           // this many bytes a line
 	bool interlaced = false;  // chroma lines belong to fields
+	bool chroma_mix = false;  // chroma mixed from the two nearest lines
 };
 
-nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
+nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay, int field)
 {
 	video_channel c;
 	u32 const ctrl = vdg(VID_CTRL);
@@ -495,6 +553,7 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
 			return c;
 		c.mpeg = true;
 		c.interlaced = mode >= 18;
+		c.chroma_mix = BIT(mode, 0);
 		break;
 	default:
 		LOGVIDEO("%s channel mode %d not shown\n", overlay ? "overlay" : "main", mode);
@@ -548,6 +607,17 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay)
 		c.vlines = BIT(dmac[CHANNEL_FIELD], 20, 2);
 	if (dmac[CHANNEL_VSTEP] & ~1U)
 		c.vstep = dmac[CHANNEL_VSTEP] & ~1U;
+	c.vline = BIT(m_field_start[field][overlay ? 1 : 0][0], 12, 12);
+	c.vfrac = BIT(m_field_start[field][overlay ? 1 : 0][1], 0, 14);
+	switch (BIT(dmac[CHANNEL_COLUMNS], 13, 3))
+	{
+	case 0: break;
+	case 2: c.taps = 2; break;
+	case 7: c.taps = 4; break;
+	default:
+		LOGVIDEO("%s channel vertical filter %d not known\n", overlay ? "overlay" : "main", BIT(dmac[CHANNEL_COLUMNS], 13, 3));
+		break;
+	}
 	if (overlay)
 	{
 		c.hstep = BIT(vdg(OVERLAY_CTRL), 8) ? 0x400 : 0x800; // pixel doubling
@@ -571,11 +641,33 @@ u32 nuon_aries2_device::video_pixel(const video_channel &c, u32 mx, u32 my, bool
 	address_space &sdram = space(AS_MAIN_BUS);
 	if (c.mpeg)
 	{
-		// the chroma line nearest, of the same field for interlaced
-		// pictures
-		u32 const cy = c.interlaced ? ((my >> 2) << 1) | (my & 1) : my >> 1;
-		u32 const pair = c.chroma + cy * c.stride + (mx & ~1U);
-		return (sdram.read_byte(c.base + my * c.stride + mx) << 24) | (sdram.read_byte(pair) << 16) | (sdram.read_byte(pair + 1) << 8);
+		// a frame line 2k (the first field's line k) or 2k + 1 (the
+		// second's): the chroma line nearest, of the same field for
+		// interlaced pictures, or the two nearest mixed
+		auto const pair = [&] (u32 cy) { u32 const a = c.chroma + cy * c.stride + (mx & ~1U); return u32(sdram.read_byte(a) << 16 | sdram.read_byte(a + 1) << 8); };
+		auto const mix = [] (u32 a, u32 b, u32 wa, u32 wb)
+		{
+			u32 const n = wa + wb;
+			return ((BIT(a, 16, 8) * wa + BIT(b, 16, 8) * wb + n / 2) / n) << 16 | ((BIT(a, 8, 8) * wa + BIT(b, 8, 8) * wb + n / 2) / n) << 8;
+		};
+		u32 const k = my >> 1;
+		bool const second = BIT(my, 0);
+		u32 crcb;
+		if (!c.chroma_mix)
+			crcb = pair(c.interlaced ? ((my >> 2) << 1) | (my & 1) : k);
+		else if (!c.interlaced)
+			// the first line of each field is the manual's special case
+			crcb = !k ? pair(second) : second ? mix(pair(k), pair(k + 1), 3, 1) : mix(pair(k - 1), pair(k), 1, 3);
+		else if (!second)
+			// the first field's chroma lines 0, 2, 4 ...
+			crcb = BIT(k, 0) ? mix(pair(k - 1), pair(k + 1), 1, 1) : pair(k);
+		else
+		{
+			// the second field's 1, 3, 5 ...
+			u32 const i = (k - 1) >> 1;
+			crcb = !k ? pair(1) : BIT(k - 1, 0) ? mix(pair(2 * i + 1), pair(2 * i + 3), 1, 3) : mix(pair(2 * i + 1), pair(2 * i + 3), 3, 1);
+		}
+		return (sdram.read_byte(c.base + my * c.stride + mx) << 24) | crcb;
 	}
 	bool low;
 	u32 const addr = c.base + pixel_offset(c.xsize, mx, my, c.bits, c.cluster, c.z, low);
@@ -621,6 +713,7 @@ u32 nuon_aries2_device::screen_update(screen_device &screen, bitmap_rgb32 &bitma
 		}
 	};
 	bitmap.fill(ycrcb_to_rgb(vdg(VID_BORDER) << 8), cliprect);
+	field_fetch();
 	attotime const frame = attotime::from_ticks(u64(video_hlen()) * video_vlen(), clock() / 2);
 	for (int overlay = 0; overlay < 2; overlay++)
 	{
@@ -630,27 +723,67 @@ u32 nuon_aries2_device::screen_update(screen_device &screen, bitmap_rgb32 &bitma
 				for (int x = cliprect.min_x; x <= std::min(cliprect.max_x, m_sub_picture.width() - 1); x++)
 					blend(bitmap.pix(y, x), m_sub_picture.pix(y, x), m_sub_picture.pix(y, x) & 0xff);
 
-		video_channel const c = video_setup(overlay);
-		if (!c.on)
-			continue;
-		int const top = std::max(cliprect.min_y, c.y0), bottom = std::min(cliprect.max_y, c.y1);
-		int const left = std::max(cliprect.min_x, c.x0), right = std::min(cliprect.max_x, c.x1 - 1);
-		for (int y = top; y <= bottom; y++)
+		video_channel const fields[2] = { video_setup(overlay, 0), video_setup(overlay, 1) };
+		for (int field = 0; field < 2; field++)
 		{
-			u32 *const dest = &bitmap.pix(y);
-			// both fields at once: the line of the field, and the field
-			u32 const line = (y - c.y0) >> 1, field = (y - c.y0) & 1;
-			u32 my = u32(u64(line) * c.vlines * c.vstep / 0x4000) + (c.vlines > 1 ? field : 0);
-			u32 const vline = c.vstart + line;
-			if (!overlay && vline < std::size(m_main_line[0]) && !m_main_line_time[field][vline].is_never()
-					&& m_main_line_time[field][vline] + frame > machine().time())
-				my = m_main_line[field][vline];
-			for (int x = left; x <= right; x++)
+			video_channel const &c = fields[field];
+			if (!c.on)
+				continue;
+			int const top = std::max(cliprect.min_y, c.y0), bottom = std::min(cliprect.max_y, c.y1);
+			int const left = std::max(cliprect.min_x, c.x0), right = std::min(cliprect.max_x, c.x1 - 1);
+			for (int y = top + ((top - c.y0 + field) & 1); y <= bottom; y += 2)
 			{
-				u32 const mx = (c.hfirst + (x - c.x0) * c.hstep) >> 11;
-				u32 const pixel = video_pixel(c, mx, my, overlay);
-				// in the overlay, a color of all zeros is transparent
-				blend(dest[x], pixel, (overlay && !(pixel & ~0xffU)) ? 0xff : pixel & 0xff);
+				u32 *const dest = &bitmap.pix(y);
+				// both fields at once: the line of the field, where its
+				// fetch is and the filter's taps (in 1/16384s) on the map
+				// lines from the one before it to the one after next
+				u32 const line = (y - c.y0) >> 1;
+				u32 const position = c.vfrac + line * c.vstep, frac = BIT(position, 0, 14);
+				u32 my = c.vline + (position >> 14) * c.vlines;
+				u32 const vline = c.vstart + line;
+				if (!overlay && vline < std::size(m_main_line[0]) && !m_main_line_time[field][vline].is_never()
+						&& m_main_line_time[field][vline] + frame > machine().time())
+					my = m_main_line[field][vline];
+				u32 taps[4] = { 0, 0x4000, 0, 0 };
+				if (c.taps == 2)
+				{
+					taps[1] = 0x4000 - frac;
+					taps[2] = frac;
+				}
+				else if (c.taps == 4)
+				{
+					// from 3/16, 10/16, 3/16 at 0 to a half each at 1/2,
+					// and the same the other way to the next line
+					u32 const t = frac <= 0x2000 ? frac * 2 : (0x4000 - frac) * 2;
+					u32 const outer = 3 * (0x4000 - t) / 16, inner = (10 * (0x4000 - t) + 8 * t) / 16;
+					taps[frac <= 0x2000 ? 0 : 3] = outer;
+					taps[frac <= 0x2000 ? 1 : 2] = inner;
+					taps[frac <= 0x2000 ? 2 : 1] = 0x4000 - outer - inner;
+				}
+				for (int x = left; x <= right; x++)
+				{
+					u32 const mx = (c.hfirst + (x - c.x0) * c.hstep) >> 11;
+					u32 pixel = video_pixel(c, mx, my, overlay);
+					if (c.taps > 1)
+					{
+						// each byte mixed; of an MPEG frame, Y alone (as the
+						// manual's list of chip bugs says)
+						u32 sum[4] = { };
+						for (int i = 0; i < 4; i++)
+							if (taps[i])
+							{
+								u32 const p = i == 1 ? pixel : video_pixel(c, mx, (i || my) ? my + i - 1 : 0, overlay);
+								for (int b = 0; b < 4; b++)
+									sum[b] += BIT(p, b * 8, 8) * taps[i];
+							}
+						u32 mixed = 0;
+						for (int b = 0; b < 4; b++)
+							mixed |= std::min<u32>((sum[b] + 0x2000) >> 14, 0xff) << (b * 8);
+						pixel = c.mpeg ? (mixed & 0xff000000) | (pixel & 0xffffff) : mixed;
+					}
+					// in the overlay, a color of all zeros is transparent
+					blend(dest[x], pixel, (overlay && !(pixel & ~0xffU)) ? 0xff : pixel & 0xff);
+				}
 			}
 		}
 	}

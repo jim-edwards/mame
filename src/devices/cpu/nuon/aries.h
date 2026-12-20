@@ -112,10 +112,11 @@ private:
 	bool dmac_command(u32 command, u32 &result);
 	static u32 ycrcb_to_rgb(u32 ycrcb);
 	struct video_channel;
-	video_channel video_setup(bool overlay);
+	video_channel video_setup(bool overlay, int field);
 	u32 video_pixel(const video_channel &c, u32 mx, u32 my, bool overlay);
 	TIMER_CALLBACK_MEMBER(video_beam);
 	void start_video_beam();
+	void field_fetch();
 	TIMER_CALLBACK_MEMBER(sub_field_end);
 	void start_sub_field();
 	void sub_decode(int field);
@@ -249,6 +250,8 @@ private:
 	// (0 main, 1 overlay, 2 sub-picture, 3 sub-picture highlight)
 	u32 m_dmac[64];
 	u32 m_dmac_channel[4][16];
+	u32 m_field_start[2][2][2];    // the main and overlay channels' registers a and c as each field started
+	u64 m_field_fetched;           // when they were last brought up to date
 
 	emu_timer *m_cdi_timer;
 	u32 m_cdi_config;

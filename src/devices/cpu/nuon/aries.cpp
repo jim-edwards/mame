@@ -188,6 +188,8 @@ void nuon_aries2_device::device_start()
 	save_item(NAME(m_io_packed));
 	save_item(NAME(m_dmac));
 	save_item(NAME(m_dmac_channel));
+	save_item(NAME(m_field_start));
+	save_item(NAME(m_field_fetched));
 
 	for (auto &t : m_system_timer)
 		t = timer_alloc(FUNC(nuon_aries2_device::system_timer), this);
@@ -221,6 +223,7 @@ void nuon_aries2_device::device_reset()
 	std::fill(&m_io_packed[0][0], &m_io_packed[0][0] + IO_UNITS * 64, 0);
 	std::fill(std::begin(m_dmac), std::end(m_dmac), 0);
 	std::fill(&m_dmac_channel[0][0], &m_dmac_channel[0][0] + 4 * 16, 0);
+	std::fill(&m_field_start[0][0][0], &m_field_start[0][0][0] + 2 * 2 * 2, 0);
 	for (auto &t : m_system_timer)
 		t->adjust(attotime::never);
 	m_video_beam->adjust(attotime::never);
@@ -229,6 +232,7 @@ void nuon_aries2_device::device_reset()
 	m_sub_picture.fill(0xff);
 	std::fill(&m_main_line_time[0][0], &m_main_line_time[0][0] + std::size(m_main_line_time) * std::size(m_main_line_time[0]), attotime::never);
 	start_sub_field();
+	m_field_fetched = 0;
 	std::fill(std::begin(m_other_bus_free), std::end(m_other_bus_free), attotime::zero);
 
 	m_ctrl_timer->adjust(attotime::never);
