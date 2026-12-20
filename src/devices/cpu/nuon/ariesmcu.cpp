@@ -112,12 +112,14 @@ void nuon_aries2_device::mcu_start()
 	save_item(NAME(m_mcu_dct_waiting));
 }
 
-void nuon_aries2_device::mcu_reset()
+// a soft reset (from the debug controller) is taken to leave the RAM alone
+void nuon_aries2_device::mcu_reset(bool power_on)
 {
 	m_mcu_count = m_mcu_head = 0;
 	m_mcu_have_residual = false;
 	std::fill(&m_mcu_predicted[0][0], &m_mcu_predicted[0][0] + 3 * 16, 0);
-	std::fill(std::begin(m_mcu_ram), std::end(m_mcu_ram), 0);
+	if (power_on)
+		std::fill(std::begin(m_mcu_ram), std::end(m_mcu_ram), 0);
 	m_mcu_semaphore_reg = 0;
 	m_mcu_high = 0;
 	m_mcu_dct_block = 0;
@@ -130,6 +132,11 @@ void nuon_aries2_device::mcu_reset()
 // given
 void nuon_aries2_device::mcu_take(const mcu_macroblock &mb, const attotime &when)
 {
+	if (mcu_held())
+	{
+		LOGMCU("MCU: a macroblock arrives while the MCU is held in reset\n");
+		return;
+	}
 	if (m_mcu_count == 2)
 	{
 		LOGMCU("MCU: a macroblock arrives with two waiting; the oldest is lost\n");

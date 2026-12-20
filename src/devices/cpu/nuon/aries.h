@@ -103,6 +103,7 @@ private:
 	void io_write(u8 unit, u32 reg, u32 data);
 	u32 misc_io_read(u32 reg);
 	void misc_io_write(u32 reg, u32 data);
+	void debug_write(u32 reg, u32 data);
 
 	// the video output unit (ariesvideo.cpp)
 	u32 video_out_read(u8 from, u32 reg);
@@ -191,7 +192,8 @@ private:
 	void bdu_decode();
 	TIMER_CALLBACK_MEMBER(bdu_done);
 	void mcu_start();
-	void mcu_reset();
+	void mcu_reset(bool power_on);
+	bool mcu_held() const;
 	void mcu_take(const mcu_macroblock &mb, const attotime &when);
 	void mcu_load_residual();
 	u32 mcu_motion(u8 mpe, const u32 *cmd);

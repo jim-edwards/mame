@@ -35,10 +35,10 @@
     TODO:
     - the Communication Bus units: video output (id 65) beyond its
       counters, video input (66), audio (67) beyond its main DMA output,
-      debug (68), miscellaneous IO (69) beyond its timers and GPIO pins
-      0-15, ROM bus (70), DMA controller (71) beyond the video channels
-      and the motion compensation unit, and external host (72); bus
-      arbitration and latency
+      debug (68) beyond the MCU's soft reset, miscellaneous IO (69) beyond
+      its timers and GPIO pins 0-15, ROM bus (70), DMA controller (71)
+      beyond the video channels and the motion compensation unit, and
+      external host (72); bus arbitration and latency
     - what the Other Bus IO area holds
     - the boot: MPE 0 starts in its instruction ROM and the others halted
       (configa's reset field on an N501); what sets the top bits of
@@ -89,6 +89,12 @@ enum : u32
 	MISC_GPIO_CTRL0 = 0x020, // pins 0-7, and 8-15 in the next
 	MISC_GPIO_AT0 = 0x028,
 	MISC_CTRL = 0x200
+};
+
+// debug controller registers
+enum : u32
+{
+	DEBUG_CTRL = 0x000
 };
 
 } // anonymous namespace
@@ -232,7 +238,7 @@ void nuon_aries2_device::device_reset()
 	spb_reset();
 	audio_reset();
 	bdu_reset();
-	mcu_reset();
+	mcu_reset(true);
 }
 
 // MPE n's local memory, as the buses see it at 20000000 + n * 00800000
@@ -379,9 +385,31 @@ void nuon_aries2_device::io_write(u8 unit, u32 reg, u32 data)
 	case COMM_MISC_IO:
 		misc_io_write(reg, data);
 		return;
+	case COMM_DEBUG:
+		debug_write(reg, data);
+		return;
 	}
 	LOGCOMM("%s: unit %02x register %x = %08x, not emulated\n", machine().describe_context(), unit, reg, data);
 	m_io[unit - COMM_VIDEO_OUT][reg & (IO_REGS - 1)] = data;
+}
+
+// The debug controller.  Bit 7 of its control register holds the motion
+// compensation unit in reset; Iron Soldier 3's movie player sets and
+// clears it before each movie, emptying the MCU of macroblocks left from
+// the last one.  The other bits, the watchdog and the debug DMA are only
+// kept.
+void nuon_aries2_device::debug_write(u32 reg, u32 data)
+{
+	m_io[COMM_DEBUG - COMM_VIDEO_OUT][reg & (IO_REGS - 1)] = data;
+	if (reg == DEBUG_CTRL && BIT(data, 7))
+		mcu_reset(false);
+	if (reg != DEBUG_CTRL)
+		LOGCOMM("%s: debug controller register %x = %08x, not emulated\n", machine().describe_context(), reg, data);
+}
+
+bool nuon_aries2_device::mcu_held() const
+{
+	return BIT(m_io[COMM_DEBUG - COMM_VIDEO_OUT][DEBUG_CTRL], 7);
 }
 
 // The miscellaneous IO unit: register 0 divides the system clock by
