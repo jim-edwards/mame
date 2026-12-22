@@ -33,12 +33,14 @@
     video clock, both fields drawn together.  The main channel shows 16-
     or 32-bit pixels (modes 1 to 3), scaled across by pixHscale; the
     overlay those, or 4- or 8-bit pixels through the color lookup table
-    (modes 0 and 9), with pixel doubling.  How the pixels are kept in
-    SDRAM is the DMA controller's: its pixel type for the channel, which
-    for 16-bit pixels may come with mode 2 as well as 1.  An overlay pixel's transparency
-    runs from 0 (opaque) to ff (transparent): the fourth byte of a 32-bit
-    pixel or color, or one level for all 16-bit pixels; a color of all
-    zeros is always transparent.
+    (modes 0 and 9), with pixel doubling.  Modes 4 to 8 show one map of a
+    triple or double buffer map.  How the pixels are kept in SDRAM is the
+    DMA controller's: its pixel type for the channel, which for 16-bit
+    pixels may come with mode 2 as well as 1, and which picks the map of a
+    triple or double buffer as a DMA transfer's would.  An overlay
+    pixel's transparency runs from 0 (opaque) to ff (transparent): the
+    fourth byte of a 32-bit pixel or color, or one level for all 16-bit
+    pixels; a color of all zeros is always transparent.
 
     The sub-picture unit shows a DVD sub-picture (subtitles, menu buttons)
     between the main channel and the overlay.  It decodes the sub-
@@ -84,9 +86,9 @@
     every chroma line the same).
 
     TODO:
-    - the triple and double buffer modes (4 to 8; the BIOS shows those
-      pixel types in mode 1, so the map's pixel type would choose them
-      too) and MPEG-1 doubling (mode 20)
+    - whether modes 4 to 8 pick the map themselves (the BIOS shows a
+      channel's pixel type in mode 1, so it is taken that the type does)
+    - MPEG-1 doubling (mode 20)
     - the 4-tap vertical filter's coefficients at other fractions, and
       any taps it has that take away (they would not show in a capture)
     - the horizontal filter (pixHscale bit 31 clear): its coefficients
@@ -514,7 +516,8 @@ struct nuon_aries2_device::video_channel
 	bool on = false;
 	int bits = 0;             // bits per pixel in SDRAM
 	bool clut = false;        // 4 and 8 bits: through the color lookup table
-	bool z = false;           // pixels with Z (mode 3)
+	u32 group = 128;          // the bytes of a tile of pixels with its Zs
+	u32 plane = 0;            // and other maps, and where the pixels are
 	bool cluster = false;
 	u32 base = 0, xsize = 0;  // the map: base address, width in 8 pixels
 	int x0 = 0, x1 = 0;       // the window: first pixel and the one after
@@ -547,7 +550,7 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay, 
 	switch (mode)
 	{
 	case 0: case 9: c.clut = true; break;
-	case 1: case 2: case 3: break;
+	case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: break;
 	case 16: case 17: case 18: case 19:
 		if (overlay)
 			return c;
@@ -573,8 +576,8 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay, 
 	case 2: case 8: c.bits = 16; break;
 	case 3: c.bits = 8; break;
 	case 4: c.bits = 32; break;
-	case 5: c.bits = 16; c.z = true; break;
-	case 6: c.bits = 32; c.z = true; break;
+	case 5: case 9: case 10: case 11: case 13: case 14: c.bits = 16; break;
+	case 6: c.bits = 32; break;
 	default:
 		LOGVIDEO("%s channel DMA type %d not shown\n", overlay ? "overlay" : "main", type);
 		return c;
@@ -584,6 +587,7 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay, 
 		LOGVIDEO("%s channel mode %d with DMA type %d not shown\n", overlay ? "overlay" : "main", mode, type);
 		return c;
 	}
+	map_planes(type, c.group, c.plane);
 	c.cluster = BIT(dmac[CHANNEL_FIELD], 14);
 	if (c.mpeg)
 	{
@@ -670,7 +674,7 @@ u32 nuon_aries2_device::video_pixel(const video_channel &c, u32 mx, u32 my, bool
 		return (sdram.read_byte(c.base + my * c.stride + mx) << 24) | crcb;
 	}
 	bool low;
-	u32 const addr = c.base + pixel_offset(c.xsize, mx, my, c.bits, c.cluster, c.z, low);
+	u32 const addr = c.base + pixel_offset(c.xsize, mx, my, c.bits, c.cluster, c.group, c.plane, low);
 	switch (c.bits)
 	{
 	case 4:

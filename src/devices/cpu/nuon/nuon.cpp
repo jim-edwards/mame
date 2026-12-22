@@ -170,6 +170,9 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_dma_head));
 	save_item(NAME(m_dma_due));
 	save_item(NAME(m_dma_taking));
+	save_item(NAME(m_done_count));
+	save_item(NAME(m_done_enabled));
+	save_item(NAME(m_dma_read));
 	save_item(NAME(m_dc_store_pending));
 	save_item(NAME(m_dc_store_due));
 	save_item(NAME(m_dc_store_addr));
@@ -223,8 +226,10 @@ void nuon_mpe_device::reset_mpe()
 {
 	std::fill(std::begin(m_r), std::end(m_r), 0);
 	std::fill(std::begin(m_ctl), std::end(m_ctl), 0);
-	// both DMA controllers are ready for a command
-	m_int_level |= INT_MDMAREADY | INT_ODMAREADY;
+	// both DMA controllers are ready for a command; an N501 shows the Main
+	// Bus DMA's debug sources mdmaotf and mdmafinish always set, clearing
+	// them or not
+	m_int_level |= INT_MDMAREADY | INT_ODMAREADY | INT_MDMAOTF | INT_MDMAFINISH;
 	m_ctl[CTL_INTSRC] = m_int_level;
 	m_ctl[CTL_EXCEPHALTEN] = 0x1fff;
 	m_writes.clear();
@@ -243,6 +248,9 @@ void nuon_mpe_device::reset_mpe()
 	m_dma_active[0] = m_dma_active[1] = 0;
 	m_dma_head[0] = m_dma_head[1] = 0;
 	m_dma_taking[0] = m_dma_taking[1] = attotime::zero;
+	m_done_count[0] = m_done_count[1] = 0;
+	m_done_enabled = false;
+	std::fill(std::begin(m_dma_read), std::end(m_dma_read), false);
 	m_dc_store_pending = false;
 	m_dc_store_due = 0;
 	m_stall = 0;
@@ -281,11 +289,20 @@ u32 nuon_mpe_device::ctl_read(u16 slot)
 	case CTL_MDMACTL:
 	case CTL_ODMACTL:
 	{
-		// priority, pending, and the commands still active
+		// priority, pending, and the commands still active; and the Main
+		// Bus's done counts, each with whether it holds a count (bits 11
+		// and 10), and whether they are enabled
 		dma_check();
 		int const bus = slot == CTL_ODMACTL;
 		attotime const now = executing() ? local_time() : machine().time();
-		return (m_ctl[slot] & 0x60) | (dma_pending(bus, now) ? 0x10 : 0) | m_dma_active[bus];
+		u32 data = (m_ctl[slot] & 0x60) | (dma_pending(bus, now) ? 0x10 : 0) | m_dma_active[bus];
+		if (!bus)
+		{
+			auto const counted = [] (u8 count) { return count && count <= DONE_COUNT_MAX; };
+			data |= (m_done_count[0] << 24) | (m_done_count[1] << 16) | (counted(m_done_count[0]) ? 0x800 : 0)
+					| (counted(m_done_count[1]) ? 0x400 : 0) | (m_done_enabled ? 0x200 : 0);
+		}
+		return data;
 	}
 	case CTL_COMMCTL:
 		return (comm_rx_visible() ? 0x80000000 : 0) | (m_comm_rx_source << 16) | (m_comm_tx_full ? 0x8000 : 0)
@@ -377,6 +394,19 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 		m_ctl[CTL_INTEN1] &= ~data;
 		break;
 	case CTL_MDMACTL:
+		// done count enable and disable together empty the counts
+		dma_check();
+		if (BIT(data, 8) && BIT(data, 9))
+			m_done_count[0] = m_done_count[1] = 0;
+		if (BIT(data, 8) || BIT(data, 9))
+			m_done_enabled = BIT(data, 9);
+		if (BIT(data, 11))
+			done_count(0, false);
+		if (BIT(data, 10))
+			done_count(1, false);
+		done_level();
+		m_ctl[slot] = data & 0x60;
+		break;
 	case CTL_ODMACTL:
 		m_ctl[slot] = data & 0x60;
 		break;
@@ -393,8 +423,12 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 			break;
 		}
 		m_dma_taking[other] = now + clocks_to_attotime(DMA_TAKE_TICKS);
-		attotime const due = m_dma_request.isnull() ? now : m_dma_request(m_number, other, data & ~15U);
-		m_dma_due[other][(m_dma_head[other] + m_dma_active[other]) % DMA_QUEUE] = due;
+		bool read = false;
+		attotime const due = m_dma_request.isnull() ? now : m_dma_request(m_number, other, data & ~15U, read);
+		unsigned const entry = (m_dma_head[other] + m_dma_active[other]) % DMA_QUEUE;
+		m_dma_due[other][entry] = due;
+		if (!other)
+			m_dma_read[entry] = read;
 		m_dma_active[other]++;
 		dma_ready(now);
 		break;
@@ -566,12 +600,46 @@ void nuon_mpe_device::dma_check()
 	{
 		while (m_dma_active[bus] && now >= m_dma_due[bus][m_dma_head[bus]])
 		{
+			if (!bus)
+				done_count(m_dma_read[m_dma_head[bus]], true);
 			m_dma_head[bus] = (m_dma_head[bus] + 1) % DMA_QUEUE;
 			m_dma_active[bus]--;
-			m_ctl[CTL_INTSRC] |= bus ? INT_ODMADONE : INT_MDMADONE;
+			if (bus || !m_done_enabled)
+				m_ctl[CTL_INTSRC] |= bus ? INT_ODMADONE : INT_MDMADONE;
 		}
 	}
+	done_level();
 	dma_ready(now);
+}
+
+// a done count runs from 0 to DONE_COUNT_MAX; counting on past it leaves
+// fe (overflow), and back past 0 ff (underflow), until the counts are
+// emptied (an N501 counts down from 0 to ff)
+void nuon_mpe_device::done_count(int which, bool up)
+{
+	u8 &count = m_done_count[which];
+	if (count > DONE_COUNT_MAX)
+		return;
+	if (up)
+		count = count == DONE_COUNT_MAX ? 0xfe : count + 1;
+	else
+		count = count ? count - 1 : 0xff;
+}
+
+// with the done counters enabled, mdmadone is held while either holds a
+// count; otherwise each Main Bus command sets it as it finishes
+void nuon_mpe_device::done_level()
+{
+	auto const counted = [] (u8 count) { return count && count <= DONE_COUNT_MAX; };
+	bool const level = m_done_enabled && (counted(m_done_count[0]) || counted(m_done_count[1]));
+	if (level)
+		set_interrupt_level(INT_MDMADONE, true);
+	else if (m_int_level & INT_MDMADONE)
+	{
+		// the level is gone: so is the bit
+		set_interrupt_level(INT_MDMADONE, false);
+		m_ctl[CTL_INTSRC] &= ~INT_MDMADONE;
+	}
 }
 
 // mdmaready and odmaready are held while a command pointer may be written

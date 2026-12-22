@@ -41,8 +41,9 @@ public:
 	bool comm_receive(u8 from, const u32 *packet, u8 info, const attotime &arrival);
 
 	// DMA: writing a command pointer hands the command at that local
-	// address to this, which says when it will have finished
-	using dma_request_delegate = device_delegate<attotime (u8 mpe, bool other_bus, u32 command)>;
+	// address to this, which says when it will have finished and whether
+	// it (the last of a batch) was a read
+	using dma_request_delegate = device_delegate<attotime (u8 mpe, bool other_bus, u32 command, bool &read)>;
 	template <typename... T> void set_dma_request(T &&... args) { m_dma_request.set(std::forward<T>(args)...); }
 
 	// a unit outside the MPE (the timers, the video time base) raising one
@@ -121,6 +122,8 @@ private:
 		INT_MDMAREADY = 1U << 7,
 		INT_ODMADONE = 1U << 8,
 		INT_ODMAREADY = 1U << 9,
+		INT_MDMAOTF = 1U << 17,
+		INT_MDMAFINISH = 1U << 19,
 		IMASK_HW1 = 1U << 1,
 		IMASK_SW1 = 1U << 3,
 		IMASK_HW2 = 1U << 5,
@@ -317,12 +320,21 @@ private:
 	// when each finishes, oldest first; until when the last one written is
 	// still being taken
 	static constexpr unsigned DMA_QUEUE = 16;
+	static constexpr u8 DONE_COUNT_MAX = 0x1d;
 	dma_request_delegate m_dma_request;
 	u8 m_dma_active[2];
 	u8 m_dma_head[2];
 	attotime m_dma_due[2][DMA_QUEUE];
 	attotime m_dma_taking[2];
 	bool dma_pending(int bus, const attotime &now) const;
+
+	// the Main Bus done counters: writes and reads finished, counted while
+	// enabled or not; and whether each queued Main Bus command reads
+	u8 m_done_count[2];
+	bool m_done_enabled;
+	bool m_dma_read[DMA_QUEUE];
+	void done_count(int which, bool up);
+	void done_level();
 
 	// the buses and the data cache's store miss waiting to land
 	bus_read_delegate m_bus_read;

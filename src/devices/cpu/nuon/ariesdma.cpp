@@ -12,6 +12,10 @@
     A write can be sparse: each long goes to every second, fourth or
     eighth long, or each half of it to every second, fourth or eighth
     halfword (the HAL writes eight interleaved runs this way at start-up).
+    A read gathers the same longs or halfwords.  Started from a halfword
+    that is not a long's, an N501 writes every eighth halfword as it
+    should, but nothing near for every second or fourth.  Mode 1 moves
+    bytes or halfwords (see dma_bytes).
 
     On an N501 a transfer to or from a part of an MPE's local window with
     nothing fitted writes nothing.
@@ -34,12 +38,21 @@
     720-wide 32-bit map needs this: the N501's player draws its start-up
     screen in one).  Pixels with Z (types 5 and 6) have a tile of Zs before
     each tile of pixels, each Z where its pixel is with byte address bit 2
-    inverted, and a 32-bit Z's halves swapped as its pixel's are.  The
-    map's base is added.
+    inverted, and a 32-bit Z's halves swapped as its pixel's are.  A
+    triple buffer map (types 9 to 12) has a tile of Zs and then tiles of
+    16-bit pixels for its maps A, B and C, in 512 bytes; a double buffer
+    map (types 13 to 15) the Zs and maps A and B, in 384.  Type 9 moves
+    map C's pixels and the Zs, 10 map B's, 11 map A's, and 12 only the
+    Zs; 13 moves map B's, 14 map A's, 15 only the Zs.  Types 0 and 7 move
+    only the Zs of a type 5 or type 6 map.  The map's base is added.
 
     A transfer runs across x, then down y; with V, down y first.  A counts
     x (with V, y) down from the start instead of up, B the other one; x
-    wraps at 1024.
+    wraps at 1024.  A chained command goes on to more blocks of the same
+    height, one for each long after it up to one with LAST, each giving its
+    x (with V, y) and width and whether the block is a line below the last
+    one's start, above it, or level with it.  A read fills the rest of its
+    last long in MPE memory with zeros.
 
     A transfer takes a fixed time plus a time per long, by bus and
     direction, and keeps its bus busy a little longer after the MPE sees it
@@ -50,7 +63,16 @@
     15), back to back (T5, runs 12 and 15), and against another MPE's.
     The player's times vary between runs, by as much as 2x at some
     lengths, presumably with what else is on the bus; the fits leave
-    those outliers out.
+    those outliers out.  Pixel transfers have their own times, by the
+    longs their pixels fill in MPE memory, fitted to one at a time
+    (pixtick): reads cost more than linear ones to start and less a long,
+    and moving Zs with the pixels costs about 1.7 ticks a long to write
+    and 4.4 to read.  Type 8 seems to cost little more than its fixed
+    time whatever its length (measured to 32 pixels): it is costed by the
+    SDRAM longs it fills, which overstates it.
+
+    mdmactl's done counters (see nuon.cpp) count a batch as a read or a
+    write by its last command.
 
     mdmactl and odmactl count the commands taken and not finished (bits
     3-0) and say when the pointer must not be written (pending, bit 4).
@@ -61,11 +83,11 @@
 
     TODO:
     - contention from video and the other units on the buses
-    - pixel transfer timing: costed as a linear one moving as many longs
-      as the pixels fill in MPE memory, unmeasured
-    - linear reads in the sparse modes, the byte and word mode, and
-      chaining
-    - the triple and double buffer types
+    - pixel transfer timing on a busy bus (one at a time was measured),
+      by the block's shape (8 x 8 blocks of 64 longs took 67 to 134
+      ticks), and for type 8
+    - the byte and word mode's writes of more than one, and from a
+      halfword that is not a long's
 */
 
 #include "emu.h"
@@ -90,9 +112,17 @@ dma_cost const DMA_COST[2][2] = {
 	{ { 14, 102, 103 }, { 26, 141, 50 } },  // Main Bus: write, read
 	{ { 43, 171, 48 }, { 47, 173, 32 } } }; // Other Bus: write, read
 
+// a pixel transfer's, by the longs of MPE memory its pixels fill: those
+// moving Zs with their pixels take longer (the bus tails are the linear
+// transfers', unmeasured)
+dma_cost const DMA_PIXEL_COST[2][2] = {
+	{ { 17, 105, 103 }, { 32, 100, 50 } },  // write, read
+	{ { 8, 165, 103 }, { 14, 435, 50 } } }; // with Z: write, read
+
 enum : u32
 {
 	DMA_BATCH = 1U << 30,
+	DMA_CHAIN = 1U << 29,
 	DMA_REMOTE = 1U << 28,
 	DMA_DIRECT = 1U << 27,
 	DMA_DUP = 1U << 26,
@@ -101,9 +131,26 @@ enum : u32
 
 } // anonymous namespace
 
+// how a map of a pixel type keeps its tiles: the bytes for each tile of
+// pixels (with the Zs and the other maps' pixels that go with it), and
+// where the type's pixels are among them; the Zs are always first
+void nuon_aries2_device::map_planes(u8 type, u32 &group, u32 &plane)
+{
+	switch (type)
+	{
+	case 0: case 5: case 6: case 7: group = 256; plane = 128; break;
+	case 9: group = 512; plane = 384; break;
+	case 10: group = 512; plane = 256; break;
+	case 11: case 12: group = 512; plane = 128; break;
+	case 13: group = 384; plane = 256; break;
+	case 14: case 15: group = 384; plane = 128; break;
+	default: group = 128; plane = 0; break;
+	}
+}
+
 // the byte offset of pixel (x, y) in a tiled map, from its base; for 4-bit
 // pixels also which nibble
-u32 nuon_aries2_device::pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool cluster, bool z_tiles, bool &low_nibble)
+u32 nuon_aries2_device::pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool cluster, u32 group, u32 plane, bool &low_nibble)
 {
 	u32 within;
 	int tile_width;
@@ -141,10 +188,10 @@ u32 nuon_aries2_device::pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool clu
 				+ ((BIT(tile_x, 0) ^ BIT(tile_y, 0)) | (BIT(tile_y, 0) << 1));
 	else
 		tile = tile_y * (tiles_per_row & 127) + tile_x;
-	return tile * (z_tiles ? 256 : 128) + (z_tiles ? 128 : 0) + within;
+	return tile * group + plane + within;
 }
 
-attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command)
+attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command, bool &read)
 {
 	address_space &local = m_mpe[mpe]->space(AS_PROGRAM);
 	attotime &free = other_bus ? m_other_bus_free[mpe] : m_main_bus_free;
@@ -161,6 +208,8 @@ attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command)
 
 		u32 longs = 0;
 		u32 size = 16;
+		bool with_z = false;
+		read = cmd[0] & DMA_READ;
 		switch (BIT(cmd[0], 14, 2))
 		{
 		case 0:
@@ -174,7 +223,7 @@ attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command)
 			if (other_bus)
 				LOGDMA("MPE %d: pixel DMA on the Other Bus\n", mpe);
 			else
-				longs = dma_pixel(mpe, cmd);
+				longs = dma_pixel(mpe, cmd, command, size, with_z);
 			break;
 		default:
 			LOGDMA("MPE %d: DMA command type %d not emulated (%08x %08x %08x %08x)\n", mpe, BIT(cmd[0], 14, 2),
@@ -184,7 +233,7 @@ attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command)
 
 		// the data moves now; the MPE sees the transfer finish when the bus
 		// would have, after the ones before it
-		dma_cost const &cost = DMA_COST[other_bus][BIT(cmd[0], 13)];
+		dma_cost const &cost = BIT(cmd[0], 14, 2) == 3 ? DMA_PIXEL_COST[with_z][read] : DMA_COST[other_bus][read];
 		attotime const start = std::max(now, free);
 		done = start + m_mpe[mpe]->clocks_to_attotime(cost.base + (cost.per_long * longs + 50) / 100);
 		free = done + m_mpe[mpe]->clocks_to_attotime(DMA_RECOVERY + (cost.tail * longs + 50) / 100);
@@ -229,11 +278,13 @@ u32 nuon_aries2_device::dma_linear(u8 mpe, bool other_bus, const u32 *cmd)
 	bool const direct = flags & DMA_DIRECT;
 	bool const dup = direct || (flags & DMA_DUP);
 
-	// the mode's low three bits spread a write: every second, fourth or
-	// eighth long of the bus side, or with bit 0, each long's two halves
-	// to every second, fourth or eighth halfword from a halfword boundary
+	// the mode's low three bits spread the bus side: every second, fourth
+	// or eighth long, or with bit 0, each long's two halves in every second,
+	// fourth or eighth halfword from a halfword boundary
 	u32 const mode = BIT(flags, 0, 5);
-	if (mode && (read || mode == 1 || mode > 7))
+	if (BIT(mode, 0, 3) == 1)
+		return dma_bytes(mpe, other_bus, cmd);
+	if (mode > 7)
 	{
 		LOGDMA("MPE %d: linear DMA mode %02x%s not emulated\n", mpe, mode, read ? " (read)" : "");
 		return 0;
@@ -243,8 +294,26 @@ u32 nuon_aries2_device::dma_linear(u8 mpe, bool other_bus, const u32 *cmd)
 		bool const halves = BIT(mode, 0);
 		u32 const stride = 1U << BIT(mode, 1, 2);
 		u32 const internal = dma_internal(mpe, flags, cmd[2] & ~3U);
-		u32 const first = direct ? cmd[2] : bus.read_dword(internal);
 		u32 const to = halves ? cmd[1] & ~1U : base;
+		if (read)
+		{
+			for (u32 i = 0; i < longs; i++)
+			{
+				u32 data;
+				if (halves)
+					data = (bus.read_word(to + i * 2 * stride * 2) << 16) | bus.read_word(to + (i * 2 + 1) * stride * 2);
+				else
+					data = bus.read_dword(to + i * stride * 4);
+				if (dma_fits(internal + i * 4))
+					bus.write_dword(internal + i * 4, data);
+			}
+			return longs;
+		}
+		// an N501 writes nothing for every second or fourth halfword from
+		// a halfword that is not a long's
+		if (halves && stride < 8 && BIT(cmd[1], 1))
+			return longs;
+		u32 const first = direct ? cmd[2] : bus.read_dword(internal);
 		for (u32 i = 0; i < longs; i++)
 		{
 			u32 const data = dup ? first : bus.read_dword(internal + i * 4);
@@ -286,41 +355,95 @@ u32 nuon_aries2_device::dma_linear(u8 mpe, bool other_bus, const u32 *cmd)
 	return longs;
 }
 
-// returns how many longs of MPE memory it moved
-u32 nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
+// the byte and word mode: UL (mode bits 4-3) 3 moves halfwords, 2 the
+// first byte of each (bits 15-8), 1 the second (bits 7-0), between
+// successive halfwords on the bus and the top half of one long in MPE
+// memory, in the same place in it as on the bus; a read clears the rest of
+// the long.  On an N501 a read from a halfword that is not a long's locks
+// up the bus.  Returns how many longs of MPE memory it moved.
+u32 nuon_aries2_device::dma_bytes(u8 mpe, bool other_bus, const u32 *cmd)
+{
+	address_space &bus = space(other_bus ? AS_OTHER_BUS : AS_MAIN_BUS);
+	u32 const flags = cmd[0];
+	u32 const count = BIT(flags, 16, 8);
+	u32 const addr = cmd[1] & ~1U;
+	u32 const internal = dma_internal(mpe, flags, cmd[2] & ~3U);
+	u8 const ul = BIT(flags, 3, 2);
+	u16 const mask = ul == 3 ? 0xffff : ul == 2 ? 0xff00 : 0x00ff;
+	if (!ul)
+	{
+		LOGDMA("MPE %d: byte mode with UL 0\n", mpe);
+		return 0;
+	}
+	if (flags & DMA_READ)
+	{
+		if (BIT(addr, 1))
+		{
+			LOGDMA("MPE %d: byte mode read from %08x, which locks up an N501\n", mpe, addr);
+			return 0;
+		}
+		for (u32 i = 0; i < count; i++)
+			if (dma_fits(addr + i * 2) && dma_fits(internal))
+				bus.write_dword(internal, u32(bus.read_word(addr + i * 2) & mask) << 16);
+		return 1;
+	}
+	u16 const data = ((flags & DMA_DIRECT) ? cmd[2] : bus.read_dword(internal)) >> 16;
+	for (u32 i = 0; i < count; i++)
+	{
+		u32 const dst = addr + i * 2;
+		if (!dma_fits(dst))
+			continue;
+		switch (ul)
+		{
+		case 1: bus.write_byte(dst + 1, data); break;
+		case 2: bus.write_byte(dst, data >> 8); break;
+		default: bus.write_word(dst, data); break;
+		}
+	}
+	return 1;
+}
+
+// returns how many longs of MPE memory it moved (for type 8, of SDRAM; a
+// direct command, taken as one), whether it moved Zs with the pixels, and
+// the command's size in bytes (a chain runs on past the usual two vectors)
+u32 nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd, u32 command, u32 &size, bool &with_z)
 {
 	address_space &bus = space(AS_MAIN_BUS);
 	u32 const flags = cmd[0];
 	u32 const mode = BIT(flags, 0, 12);
 	u32 const xsize = BIT(flags, 16, 8);
-	u32 const base = cmd[1] & ~1U;
+	u32 const base = cmd[1] & 0x7ffffffe;
 	u32 const x0 = BIT(cmd[2], 0, 11), xlen = BIT(cmd[2], 16, 10);
 	u32 const y0 = BIT(cmd[3], 0, 11), ylen = BIT(cmd[3], 16, 10);
-	u32 const internal = dma_internal(mpe, flags, cmd[4] & ~3U);
+	u32 const internal = dma_internal(mpe, flags, cmd[4] & 0x7ffffffc);
 	bool const read = flags & DMA_READ;
 	bool const cluster = BIT(mode, 11), back_b = BIT(mode, 9), vertical = BIT(mode, 8), back_a = BIT(mode, 0);
 	u8 const type = BIT(mode, 4, 4);
 	u8 const zcmp = BIT(mode, 1, 3);
 
 	bool const direct = flags & DMA_DIRECT;
-	if (BIT(flags, 29) || (direct && read))
+	bool const chain = flags & DMA_CHAIN;
+	if (direct && read)
 	{
-		LOGDMA("MPE %d: chained pixel DMA, or a direct read, not emulated\n", mpe);
+		LOGDMA("MPE %d: direct pixel read, not emulated\n", mpe);
 		return 0;
 	}
 
 	// sizes in SDRAM and in MPE memory, in bits; type 8 is 32-bit pixels in
-	// MPE memory stored as 16-bit ones, and types 5 and 6 with ZZZ 7 move
-	// pixels alone
+	// MPE memory stored as 16-bit ones, and the types with Z move pixels
+	// alone with ZZZ 7
 	int dram_bits, mpe_bits;
-	bool z = false;
+	bool z = false, z_only = false;
 	switch (type)
 	{
+	case 0: case 12: case 15: dram_bits = mpe_bits = 16; z = z_only = true; break;
+	case 7: dram_bits = mpe_bits = 32; z = z_only = true; break;
 	case 1: dram_bits = mpe_bits = 4; break;
 	case 2: dram_bits = mpe_bits = 16; break;
 	case 3: dram_bits = mpe_bits = 8; break;
 	case 4: dram_bits = mpe_bits = 32; break;
-	case 5: dram_bits = 16; z = true; mpe_bits = zcmp == 7 ? 16 : 32; break;
+	case 5: case 9: case 10: case 11: case 13: case 14:
+		dram_bits = 16; z = true; mpe_bits = zcmp == 7 ? 16 : 32; break;
 	case 6: dram_bits = 32; z = true; mpe_bits = zcmp == 7 ? 32 : 64; break;
 	case 8: dram_bits = 16; mpe_bits = 32; break;
 	default:
@@ -328,6 +451,8 @@ u32 nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 		return 0;
 	}
 	bool const z_moves = z && zcmp != 7;
+	u32 group, plane;
+	map_planes(type, group, plane);
 
 	// with DUP, every pixel comes from the first long, a narrower pixel
 	// from its low bits (the SDK's 2D library fills 8-bit maps with the
@@ -418,53 +543,114 @@ u32 nuon_aries2_device::dma_pixel(u8 mpe, const u32 *cmd)
 		}
 	};
 
-	u32 const outer = vertical ? xlen : ylen, inner = vertical ? ylen : xlen;
-	bool const back_x = vertical ? back_b : back_a, back_y = vertical ? back_a : back_b;
+	// the k'th pixel in MPE memory to or from (x, y), with its Z
 	u32 k = 0;
-	for (u32 o = 0; o < outer; o++)
+	auto const move = [&] (u32 x, u32 y)
 	{
-		for (u32 i = 0; i < inner; i++, k++)
+		x &= 1023;
+		y &= 2047;
+		bool low;
+		u32 const offs = pixel_offset(xsize, x, y, dram_bits, cluster, group, plane, low);
+		// the Z sits where its pixel would in the group's first tile, with
+		// byte address bit 2 inverted (halfword index bit 1, word index
+		// bit 0)
+		u32 const zaddr = (offs - plane) ^ 4;
+		bool const swap = dram_bits == 32 && BIT(x, 0);
+
+		if (z_only)
 		{
-			u32 const dx = vertical ? o : i, dy = vertical ? i : o;
-			u32 const x = (back_x ? x0 - dx : x0 + dx) & 1023;
-			u32 const y = (back_y ? y0 - dy : y0 + dy) & 2047;
-			bool low;
-			u32 const offs = pixel_offset(xsize, x, y, dram_bits, cluster, z, low);
-			// the Z sits where its pixel would in the tile before, with byte
-			// address bit 2 inverted (halfword index bit 1, word index bit 0)
-			u32 const zaddr = (offs - 128) ^ 4;
-			bool const swap = dram_bits == 32 && BIT(x, 0);
-
 			if (read)
+				mpe_write(k, dram_read(zaddr, dram_bits, false));
+			else
 			{
-				u32 p = dram_read(offs, dram_bits, low);
-				if (swap)
-					p = std::rotl<u32>(p, 16);
-				u64 value = p;
-				if (type == 5 && z_moves)
-					value = (p << 16) | dram_read(zaddr, 16, false);
-				else if (type == 6 && z_moves)
-					value = (u64(p) << 32) | (swap ? std::rotl<u32>(dram_read(zaddr, 32, false), 16) : dram_read(zaddr, 32, false));
-				mpe_write(k, value);
-				continue;
+				u32 const zval = mpe_read(k);
+				if (!inhibit(dram_read(zaddr, dram_bits, false), zval))
+					dram_write(zaddr, dram_bits, false, swap ? std::rotl<u32>(zval, 16) : zval);
 			}
-
-			u64 const v = mpe_read(k);
-			u32 pixel, zval = 0;
-			switch (type)
-			{
-			case 5: pixel = z_moves ? u32(v >> 16) : u32(v); zval = u32(v) & 0xffff; break;
-			case 6: pixel = z_moves ? u32(v >> 32) : u32(v); zval = u32(v); break;
-			case 8: pixel = direct ? u32(v) : (BIT(v, 26, 6) << 10) | (BIT(v, 19, 5) << 5) | BIT(v, 11, 5); break;
-			default: pixel = u32(v); break;
-			}
-			if (z_moves && zcmp && inhibit(dram_read(zaddr, dram_bits, false), zval))
-				continue;
-			dram_write(offs, dram_bits, low, swap ? std::rotl<u32>(pixel, 16) : pixel);
-			if (z_moves)
-				dram_write(zaddr, dram_bits, false, swap ? std::rotl<u32>(zval, 16) : zval);
+			return;
 		}
+		if (read)
+		{
+			u32 p = dram_read(offs, dram_bits, low);
+			if (swap)
+				p = std::rotl<u32>(p, 16);
+			u64 value = p;
+			if (dram_bits == 16 && z_moves)
+				value = (p << 16) | dram_read(zaddr, 16, false);
+			else if (dram_bits == 32 && z_moves)
+				value = (u64(p) << 32) | (swap ? std::rotl<u32>(dram_read(zaddr, 32, false), 16) : dram_read(zaddr, 32, false));
+			mpe_write(k, value);
+			return;
+		}
+
+		u64 const v = mpe_read(k);
+		u32 pixel, zval = 0;
+		switch (type)
+		{
+		case 5: case 9: case 10: case 11: case 13: case 14:
+			pixel = z_moves ? u32(v >> 16) : u32(v); zval = u32(v) & 0xffff; break;
+		case 6: pixel = z_moves ? u32(v >> 32) : u32(v); zval = u32(v); break;
+		case 8: pixel = direct ? u32(v) : (BIT(v, 26, 6) << 10) | (BIT(v, 19, 5) << 5) | BIT(v, 11, 5); break;
+		default: pixel = u32(v); break;
+		}
+		if (z_moves && zcmp && inhibit(dram_read(zaddr, dram_bits, false), zval))
+			return;
+		dram_write(offs, dram_bits, low, swap ? std::rotl<u32>(pixel, 16) : pixel);
+		if (z_moves)
+			dram_write(zaddr, dram_bits, false, swap ? std::rotl<u32>(zval, 16) : zval);
+	};
+
+	// the pixels run along strips (rows, or with V columns), A counting
+	// along them backwards and B across them
+	auto const strips = [&] (u32 across, u32 count, u32 along, u32 len)
+	{
+		for (u32 o = 0; o < count; o++)
+		{
+			for (u32 i = 0; i < len; i++, k++)
+			{
+				u32 const a = back_a ? along - i : along + i, b = back_b ? across - o : across + o;
+				move(vertical ? b : a, vertical ? a : b);
+			}
+		}
+	};
+	// a read fills MPE memory a long at a time, the rest of the last one
+	// with zeros
+	auto const finish = [&] () -> u32
+	{
+		if (read)
+			for (u32 j = k; (j * mpe_bits) & 31; j++)
+				mpe_write(j, 0);
+		with_z = z_moves && !z_only;
+		if (direct)
+			return 1;
+		return (k * (type == 8 ? dram_bits : mpe_bits) + 31) / 32;
+	};
+	u32 const height = vertical ? xlen : ylen;
+	if (!chain)
+	{
+		strips(vertical ? x0 : y0, height, vertical ? y0 : x0, vertical ? ylen : xlen);
+		return finish();
 	}
-	return (xlen * ylen * mpe_bits + 31) / 32;
+
+	// a chain: the command's block, then a block as tall (with V, as
+	// wide) for each chain word after the command, which gives its start
+	// and length and steps across by one from the block before's start or
+	// not at all; it ends at a word with LAST (an N501 goes on past a
+	// PLAST)
+	address_space &local = m_mpe[mpe]->space(AS_PROGRAM);
+	u32 across = vertical ? x0 : y0;
+	strips(across, height, vertical ? y0 : x0, vertical ? ylen : xlen);
+	int n = 5;
+	for ( ; n < 255; n++)
+	{
+		u32 const word = local.read_dword(command + n * 4);
+		if (BIT(word, 14, 2) != 1)
+			across += BIT(word, 15) ? -1 : 1;
+		strips(across, height, BIT(word, 0, 11), BIT(word, 16, 10));
+		if (BIT(word, 30))
+			break;
+	}
+	size = std::max<u32>(32, ((n + 1) * 4 + 15) & ~15U);
+	return finish();
 }
 

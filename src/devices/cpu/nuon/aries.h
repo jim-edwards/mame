@@ -87,10 +87,12 @@ private:
 	void bus_write(u32 addr, u32 data);
 
 	// DMA (ariesdma.cpp)
-	static u32 pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool cluster, bool z_tiles, bool &low_nibble);
-	attotime dma_request(u8 mpe, bool other_bus, u32 command);
+	static void map_planes(u8 type, u32 &group, u32 &plane);
+	static u32 pixel_offset(u32 xsize, u32 x, u32 y, int bits, bool cluster, u32 group, u32 plane, bool &low_nibble);
+	attotime dma_request(u8 mpe, bool other_bus, u32 command, bool &read);
 	u32 dma_linear(u8 mpe, bool other_bus, const u32 *cmd);
-	u32 dma_pixel(u8 mpe, const u32 *cmd);
+	u32 dma_pixel(u8 mpe, const u32 *cmd, u32 command, u32 &size, bool &with_z);
+	u32 dma_bytes(u8 mpe, bool other_bus, const u32 *cmd);
 	u32 dma_internal(u8 mpe, u32 flags, u32 addr) const;
 	bool dma_fits(u32 addr) const;
 
