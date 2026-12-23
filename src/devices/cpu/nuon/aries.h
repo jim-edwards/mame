@@ -205,6 +205,8 @@ private:
 	void mcu_take(const mcu_macroblock &mb, const attotime &when);
 	void mcu_load_residual();
 	u32 mcu_motion(u8 mpe, const u32 *cmd);
+	static u32 mpeg_luma_offset(u32 width_mb, u32 x, u32 y);
+	static u32 mpeg_chroma_offset(u32 width_mb, u32 x, u32 y, bool cr);
 	bool mcu_command(u32 command, u32 &result);
 	TIMER_CALLBACK_MEMBER(mcu_dct_done);
 

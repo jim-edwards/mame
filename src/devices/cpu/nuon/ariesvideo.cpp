@@ -557,9 +557,9 @@ struct nuon_aries2_device::video_channel
 	u32 hfirst = 0;           // the first pixel's position, 2.11
 	u32 clut_high = 0;        // the upper bits of a 4-bit pixel's color
 	u8 alpha16 = 0;           // a 16-bit overlay's transparency
-	bool mpeg = false;        // an MPEG frame: Y, and Cr/Cb pairs at
-	u32 chroma = 0;           // half resolution, in raster maps of
-	u32 stride = 0;           // this many bytes a line
+	bool mpeg = false;        // an MPEG frame: Y, and Cr and Cb at half
+	u32 chroma = 0;           // resolution, laid out as the MCU writes
+	u32 width_mb = 0;         // them, this many macroblocks wide
 	bool interlaced = false;  // chroma lines belong to fields
 	bool chroma_mix = false;  // chroma mixed from the two nearest lines
 };
@@ -616,9 +616,9 @@ nuon_aries2_device::video_channel nuon_aries2_device::video_setup(bool overlay, 
 	c.cluster = BIT(dmac[CHANNEL_FIELD], 14);
 	if (c.mpeg)
 	{
-		// register 2 is the chroma map, register 8 the line length in 16s
+		// register 2 is the chroma map, register 8 the width in 16s
 		c.chroma = dmac[CHANNEL_CHROMA] << 7;
-		c.stride = BIT(dmac[CHANNEL_COLUMNS], 0, 10) * 16;
+		c.width_mb = BIT(dmac[CHANNEL_COLUMNS], 0, 10);
 	}
 	int const tile_width = 128 / c.bits; // pixels across a tile row
 	c.on = true;
@@ -673,7 +673,11 @@ u32 nuon_aries2_device::video_pixel(const video_channel &c, u32 mx, u32 my, bool
 		// a frame line 2k (the first field's line k) or 2k + 1 (the
 		// second's): the chroma line nearest, of the same field for
 		// interlaced pictures, or the two nearest mixed
-		auto const pair = [&] (u32 cy) { u32 const a = c.chroma + cy * c.stride + (mx & ~1U); return u32(sdram.read_byte(a) << 16 | sdram.read_byte(a + 1) << 8); };
+		auto const pair = [&] (u32 cy)
+		{
+			return u32(sdram.read_byte(c.chroma + mpeg_chroma_offset(c.width_mb, mx >> 1, cy, true)) << 16
+					| sdram.read_byte(c.chroma + mpeg_chroma_offset(c.width_mb, mx >> 1, cy, false)) << 8);
+		};
 		auto const mix = [] (u32 a, u32 b, u32 wa, u32 wb)
 		{
 			u32 const n = wa + wb;
@@ -696,7 +700,7 @@ u32 nuon_aries2_device::video_pixel(const video_channel &c, u32 mx, u32 my, bool
 			u32 const i = (k - 1) >> 1;
 			crcb = !k ? pair(1) : BIT(k - 1, 0) ? mix(pair(2 * i + 1), pair(2 * i + 3), 1, 3) : mix(pair(2 * i + 1), pair(2 * i + 3), 3, 1);
 		}
-		return (sdram.read_byte(c.base + my * c.stride + mx) << 24) | crcb;
+		return (sdram.read_byte(c.base + mpeg_luma_offset(c.width_mb, mx, my)) << 24) | crcb;
 	}
 	bool low;
 	u32 const addr = c.base + pixel_offset(c.xsize, mx, my, c.bits, c.cluster, c.group, c.plane, low);
