@@ -62,8 +62,17 @@
     and set iqValid; 3 and 7 read the de-zigzag memory and the weights
     back.
 
+    A macroblock takes the same time whatever it holds: 759 ticks from
+    vldcmd 5 to bdumbdone and 150 more until its IDCT is in the MCU, on an
+    N501 with blocks of 0 to 63 coefficients, one block coded or six,
+    intra or not (nuon-probe's bdu tests).  The BDU's resets leave what
+    VLD DMA has brought in the bit shifter, and do not stop a decode
+    that is waiting for more data: the player's decoder finds its place
+    with start codes.
+
     TODO:
-    - the BDU's timing: a macroblock takes a guessed number of ticks
+    - vldcmd 1 (get start code) on an N501: nuon-probe's one try came
+      while the BDU was stuck in a decode, so it showed nothing
     - reading the de-zigzag memory and the weights back (commands 3 and
       7), and where vldDc is
     - the debug registers' state machine fields
@@ -130,9 +139,11 @@ constexpr u32 INT_BDU_ERROR = 1U << 21, INT_BDU_MB_DONE = 1U << 22, INT_MCU_DCT_
 // the bits vlddata shows
 constexpr unsigned DATA_BITS = 28;
 
-// ticks for the BDU to decode a macroblock: a few to start, one a code,
-// then the IDCT of each coded block on its way to the MCU (guesses)
-constexpr u32 DECODE_TICKS = 16, CODE_TICKS = 1, IDCT_TICKS = 80;
+// ticks from vldcmd 5 until the BDU is done with a macroblock (bdumbdone)
+// and until its IDCT is in the MCU (mcudctdone): the same whatever the
+// macroblock holds, from no coefficients to 63 in every block, with one
+// block coded or all six (measured on an N501)
+constexpr u32 DECODE_TICKS = 759, IDCT_TICKS = 150;
 
 // ISO/IEC 13818-2 scan orders: the raster position of each coefficient
 u8 const SCAN[2][64] = {
@@ -820,11 +831,10 @@ void nuon_aries2_device::bdu_decode()
 		return;
 	}
 
-	u32 const ticks = DECODE_TICKS + codes * CODE_TICKS;
+	u32 const ticks = DECODE_TICKS;
 	m_bdu_busy = true;
 	m_bdu_timer->adjust(now + m_mpe[2]->clocks_to_attotime(ticks) - machine().time());
-	u32 const coded = std::popcount(m_bdu_cbp & 0x3f);
-	mcu_take(mb, now + m_mpe[2]->clocks_to_attotime(ticks + coded * IDCT_TICKS));
+	mcu_take(mb, now + m_mpe[2]->clocks_to_attotime(ticks + IDCT_TICKS));
 }
 
 TIMER_CALLBACK_MEMBER(nuon_aries2_device::bdu_done)
