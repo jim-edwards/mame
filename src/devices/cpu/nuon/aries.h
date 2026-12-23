@@ -109,6 +109,7 @@ private:
 
 	// the video output unit (ariesvideo.cpp)
 	u32 video_out_read(u8 from, u32 reg);
+	bool display_fetching(u8 mpe, const attotime &since);
 	void video_out_write(u32 reg, u32 data);
 	void video_out_write_mode2(u32 packed);
 	bool dmac_command(u32 command, u32 &result);

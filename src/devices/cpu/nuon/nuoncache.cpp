@@ -32,8 +32,19 @@
 
     Timing: the ways are searched one a tick, starting with the way last
     used, so a hit in another way costs a tick for each way passed over.
-    A miss searches them all, then waits 46 ticks for the line from Main
-    Bus SDRAM and 72 from the System Bus.
+    A miss searches them all, then waits for the whole line: 45 ticks from
+    Main Bus SDRAM, 72 from the System Bus, and 14 more for a 32-byte line
+    when a dirty line is written back first (other line sizes are taken
+    in proportion, not measured).  A hit or a second miss straight after
+    costs no more than it would otherwise.  Main Bus SDRAM keeps one row
+    open in all, the 1 KB row read last, and a line from it comes 3 ticks
+    sooner; an idle bus keeps it open (for at least 1100 ticks), the
+    display's fetches close it.  Of the other users of the bus only the
+    display is counted, not DMA or the other MPEs.  On an N501 the
+    display's fetches also hold misses up while a line is displayed:
+    with a 16-bit picture, a third of them by up to 22 ticks.  That is
+    not emulated (nuon-probe's run 17; with the display off every miss
+    takes the time above).
 */
 
 #include "emu.h"
@@ -46,9 +57,12 @@ constexpr u32 TAG_DIRTY = 1U << 1;
 constexpr u32 TAG_UPPER = 1U << 4;
 constexpr u32 DC_FILLING = 1U << 29;
 
-// ticks to bring a line in, by bus
-constexpr u32 FILL_MAIN = 46;
+// ticks to bring a line in, by bus, the ticks a line from Main Bus SDRAM's
+// open row saves, and the ticks to write a dirty 32-byte line back first
+constexpr u32 FILL_MAIN = 45;
 constexpr u32 FILL_OTHER = 72;
+constexpr u32 OPEN_ROW_SAVES = 3;
+constexpr u32 WRITEBACK_32 = 14;
 constexpr u32 IFILL = 63;
 
 } // anonymous namespace
@@ -94,13 +108,33 @@ u32 nuon_mpe_device::dcache_fill(u32 addr, const cache_shape &c)
 	u32 const tag_addr = 0x20400000 + (way * c.sets + set) * 4;
 	u32 const data = 0x20100000 + way * c.way_size + set * c.block;
 	u32 const old = m_program.read_dword(tag_addr);
-	m_stall += line >= 0x80000000 ? FILL_OTHER : FILL_MAIN;
+	// the row a Main Bus access leaves open (System Bus SDRAM's rows are
+	// not measured)
+	auto const row = [this] (u32 a)
+	{
+		if (a < 0x80000000)
+		{
+			m_dc_open_row = a >> 10;
+			m_dc_row_opened = local_time();
+		}
+	};
 	if ((old & TAG_VALID) && (old & TAG_DIRTY))
 	{
+		m_stall += WRITEBACK_32 * c.block / 32;
 		u32 const victim = old & ~(c.block - 1);
 		for (u32 i = 0; i < c.block; i += 4)
 			m_bus_write(victim + i, m_program.read_dword(data + i));
+		row(victim);
 	}
+	if (line >= 0x80000000)
+		m_stall += FILL_OTHER;
+	else
+	{
+		bool const open = (line >> 10) == m_dc_open_row
+				&& (m_display_fetching.isnull() || !m_display_fetching(m_number, m_dc_row_opened));
+		m_stall += open ? FILL_MAIN - OPEN_ROW_SAVES : FILL_MAIN;
+	}
+	row(line);
 	for (u32 i = 0; i < c.block; i += 4)
 		m_program.write_dword(data + i, m_bus_read(line + i));
 	m_program.write_dword(tag_addr, line | TAG_VALID);

@@ -75,6 +75,11 @@ public:
 	template <typename... T> void set_bus_read(T &&... args) { m_bus_read.set(std::forward<T>(args)...); }
 	template <typename... T> void set_bus_write(T &&... args) { m_bus_write.set(std::forward<T>(args)...); }
 
+	// whether the display has fetched from Main Bus SDRAM between a time
+	// and the MPE's time
+	using display_fetching_delegate = device_delegate<bool (u8 mpe, const attotime &since)>;
+	template <typename... T> void set_display_fetching(T &&... args) { m_display_fetching.set(std::forward<T>(args)...); }
+
 protected:
 	// device_t implementation
 	virtual void device_resolve_objects() override ATTR_COLD;
@@ -339,11 +344,14 @@ private:
 	// the buses and the data cache's store miss waiting to land
 	bus_read_delegate m_bus_read;
 	bus_write_delegate m_bus_write;
+	display_fetching_delegate m_display_fetching;
 	u32 m_stall;          // ticks the current instruction waits, on top of its own
 	bool m_dc_store_pending;
 	u64 m_dc_store_due;    // the cycle by which the line is in, if nothing touches the cache first
 	u32 m_dc_store_addr, m_dc_store_data;
 	u8 m_dc_store_bytes;
+	u32 m_dc_open_row;     // the Main Bus SDRAM row the cache's last access left open
+	attotime m_dc_row_opened;
 	u32 m_comm_tx[4], m_comm_rx[4];
 	u32 m_commctl;       // the read/write bits: receive disable, retry, lock, target
 	u8 m_comm_tx_info, m_comm_rx_info, m_comm_rx_source;

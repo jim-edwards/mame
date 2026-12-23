@@ -236,6 +236,31 @@ u32 nuon_aries2_device::video_out_read(u8 from, u32 reg)
 	}
 }
 
+// Whether the display has fetched between a time and an MPE's time: the
+// main channel or the overlay is on and the beam has been in the picture
+// (the BIOS's full-screen window), not only in blanking.  On an N501 a
+// cache miss in that part of a line can wait for the fetches, and the
+// fetches close the SDRAM row the cache left open; in blanking a miss
+// never waits (nuon-probe's trace and vidbus tests).
+bool nuon_aries2_device::display_fetching(u8 mpe, const attotime &since)
+{
+	u32 const ctrl = vdg(VID_CTRL);
+	if (!BIT(ctrl, CTRL_MAIN_ON) && !BIT(ctrl, CTRL_OVERLAY_ON))
+		return false;
+	u64 const hlen = video_hlen();
+	u32 const vlen = video_vlen(), field_lines = vlen / 2;
+	u64 const from = since.as_ticks(clock() / 2), to = m_mpe[mpe]->local_time().as_ticks(clock() / 2);
+	// the vertical blanking is far shorter than this many lines
+	for (u64 line = from / hlen; line <= to / hlen && line < from / hlen + 32; line++)
+	{
+		u32 const l = line % vlen;
+		u32 const field_line = l < field_lines ? l : l - field_lines;
+		if (field_line >= ACTIVE_VSTART && field_line < ACTIVE_VSTART + 240 && to >= line * hlen + ACTIVE_HSTART)
+			return true;
+	}
+	return to / hlen >= from / hlen + 32;
+}
+
 void nuon_aries2_device::video_out_write(u32 reg, u32 data)
 {
 	LOGVIDEO("video output register %03x = %08x\n", reg, data);

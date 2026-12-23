@@ -75,6 +75,7 @@ nuon_mpe_device::nuon_mpe_device(const machine_config &mconfig, const char *tag,
 	, m_dma_request(*this)
 	, m_bus_read(*this)
 	, m_bus_write(*this)
+	, m_display_fetching(*this)
 {
 }
 
@@ -112,6 +113,7 @@ void nuon_mpe_device::device_resolve_objects()
 	m_dma_request.resolve();
 	m_bus_read.resolve();
 	m_bus_write.resolve();
+	m_display_fetching.resolve();
 	m_unit_read.resolve();
 	m_unit_write.resolve();
 }
@@ -178,6 +180,8 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_dc_store_addr));
 	save_item(NAME(m_dc_store_data));
 	save_item(NAME(m_dc_store_bytes));
+	save_item(NAME(m_dc_open_row));
+	save_item(NAME(m_dc_row_opened));
 	m_saved_write_count = 0;
 	save_item(STRUCT_MEMBER(m_saved_writes, reg));
 	save_item(STRUCT_MEMBER(m_saved_writes, port));
@@ -256,6 +260,8 @@ void nuon_mpe_device::reset_mpe()
 	m_stall = 0;
 	m_dc_store_addr = m_dc_store_data = 0;
 	m_dc_store_bytes = 0;
+	m_dc_open_row = ~0U;
+	m_dc_row_opened = attotime::zero;
 
 	// coming out of reset, MPE 0 runs its instruction ROM and the others
 	// stay halted; configa says which
