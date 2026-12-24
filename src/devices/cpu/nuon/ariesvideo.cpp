@@ -98,6 +98,10 @@
       count from the picture's left edge), more than one highlight band
       in a field, the FIFO registers
     - screen timing from the video registers
+    - how the fetch holds the Main Bus with 32-bit pixels, the overlay or
+      an MPEG frame (only a 16-bit main channel is measured)
+    - a vidCtrl write takes effect at the next field on the player (the
+      display goes off there); here it does at once
 */
 
 #include "emu.h"
@@ -172,6 +176,11 @@ constexpr int CHANNEL_TYPE = 7;
 // N501's BIOS puts its full-screen windows at
 constexpr u32 ACTIVE_HSTART = 0x21f;
 constexpr u32 ACTIVE_VSTART = 0x17;
+
+// the ticks, from the start of the window, the main channel's fetch holds
+// the bus in a line of the picture
+constexpr u32 FETCH_FROM = 16;
+constexpr u32 FETCH_TO = 2872;
 
 // the register each mode 2 number writes (mode 1 address), or ~0 for
 // numbers with no register; 0x01 and 0x03 are the second parts of
@@ -248,7 +257,7 @@ bool nuon_aries2_device::display_fetching(u8 mpe, const attotime &since)
 	if (!BIT(ctrl, CTRL_MAIN_ON) && !BIT(ctrl, CTRL_OVERLAY_ON))
 		return false;
 	u64 const hlen = video_hlen();
-	u32 const vlen = video_vlen(), field_lines = vlen / 2;
+	u32 const vlen = video_vlen(), field_lines = (vlen + 1) / 2;
 	u64 const from = since.as_ticks(clock() / 2), to = m_mpe[mpe]->local_time().as_ticks(clock() / 2);
 	// the vertical blanking is far shorter than this many lines
 	for (u64 line = from / hlen; line <= to / hlen && line < from / hlen + 32; line++)
@@ -259,6 +268,34 @@ bool nuon_aries2_device::display_fetching(u8 mpe, const attotime &since)
 			return true;
 	}
 	return to / hlen >= from / hlen + 32;
+}
+
+// The ticks a Main Bus line fill starting at an MPE's time waits for the
+// display.  In a line of the picture the main channel's fetch takes the bus
+// every 16 ticks, from a little after the window starts to a little before
+// it ends, and a fill waits for it as this table has, by its start's tick
+// from the window's start; every fourth fetch holds a fill 3 ticks longer.
+// Measured with a 16-bit picture 720 pixels wide (nuon-probe's vidmap
+// tests), leaving out the first 60 ticks or so, where the fetch takes the
+// bus more often.
+u32 nuon_aries2_device::display_hold(u8 mpe)
+{
+	static u8 const hold[64] = {
+		0, 0, 14, 11, 6, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0,
+		0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
+		0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
+		0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0 };
+	if (!BIT(vdg(VID_CTRL), CTRL_MAIN_ON))
+		return 0;
+	u64 const hlen = video_hlen();
+	u32 const vlen = video_vlen();
+	u64 const now = m_mpe[mpe]->local_time().as_ticks(clock() / 2);
+	u32 const l = (now / hlen) % vlen, h = now % hlen;
+	u32 const field_line = l < (vlen + 1) / 2 ? l : l - (vlen + 1) / 2;
+	if (field_line < ACTIVE_VSTART || field_line >= ACTIVE_VSTART + 240
+			|| h < ACTIVE_HSTART + FETCH_FROM || h >= ACTIVE_HSTART + FETCH_TO)
+		return 0;
+	return hold[(h - ACTIVE_HSTART) % 64];
 }
 
 void nuon_aries2_device::video_out_write(u32 reg, u32 data)

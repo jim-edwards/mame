@@ -80,6 +80,11 @@ public:
 	using display_fetching_delegate = device_delegate<bool (u8 mpe, const attotime &since)>;
 	template <typename... T> void set_display_fetching(T &&... args) { m_display_fetching.set(std::forward<T>(args)...); }
 
+	// the ticks a Main Bus line fill starting at the MPE's time waits for
+	// the display's fetches
+	using display_hold_delegate = device_delegate<u32 (u8 mpe)>;
+	template <typename... T> void set_display_hold(T &&... args) { m_display_hold.set(std::forward<T>(args)...); }
+
 protected:
 	// device_t implementation
 	virtual void device_resolve_objects() override ATTR_COLD;
@@ -345,6 +350,7 @@ private:
 	bus_read_delegate m_bus_read;
 	bus_write_delegate m_bus_write;
 	display_fetching_delegate m_display_fetching;
+	display_hold_delegate m_display_hold;
 	u32 m_stall;          // ticks the current instruction waits, on top of its own
 	bool m_dc_store_pending;
 	u64 m_dc_store_due;    // the cycle by which the line is in, if nothing touches the cache first

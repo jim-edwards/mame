@@ -76,6 +76,7 @@ nuon_mpe_device::nuon_mpe_device(const machine_config &mconfig, const char *tag,
 	, m_bus_read(*this)
 	, m_bus_write(*this)
 	, m_display_fetching(*this)
+	, m_display_hold(*this)
 {
 }
 
@@ -114,6 +115,7 @@ void nuon_mpe_device::device_resolve_objects()
 	m_bus_read.resolve();
 	m_bus_write.resolve();
 	m_display_fetching.resolve();
+	m_display_hold.resolve();
 	m_unit_read.resolve();
 	m_unit_write.resolve();
 }

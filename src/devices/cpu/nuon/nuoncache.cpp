@@ -40,11 +40,16 @@
     open in all, the 1 KB row read last, and a line from it comes 3 ticks
     sooner; an idle bus keeps it open (for at least 1100 ticks), the
     display's fetches close it.  Of the other users of the bus only the
-    display is counted, not DMA or the other MPEs.  On an N501 the
-    display's fetches also hold misses up while a line is displayed:
-    with a 16-bit picture, a third of them by up to 22 ticks.  That is
-    not emulated (nuon-probe's run 17; with the display off every miss
-    takes the time above).
+    display is counted, not DMA or the other MPEs.  The display's fetches
+    also hold a miss up while a line is displayed, by up to 14 ticks, by
+    when in the fetch's 16-tick round it starts (see display_hold in
+    ariesvideo.cpp; with the display off every miss takes the time above).
+
+    TODO:
+    - misses one after another: on the player a stream of them is held up
+      by 0 to 2 ticks a miss on the whole, and the time varies between
+      runs by as much; held as single misses are, they come out 1 to 3
+      ticks slower
 */
 
 #include "emu.h"
@@ -133,6 +138,8 @@ u32 nuon_mpe_device::dcache_fill(u32 addr, const cache_shape &c)
 		bool const open = (line >> 10) == m_dc_open_row
 				&& (m_display_fetching.isnull() || !m_display_fetching(m_number, m_dc_row_opened));
 		m_stall += open ? FILL_MAIN - OPEN_ROW_SAVES : FILL_MAIN;
+		if (!m_display_hold.isnull())
+			m_stall += m_display_hold(m_number);
 	}
 	row(line);
 	for (u32 i = 0; i < c.block; i += 4)

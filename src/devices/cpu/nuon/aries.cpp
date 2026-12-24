@@ -155,6 +155,7 @@ void nuon_aries2_device::device_add_mconfig(machine_config &config)
 		m_mpe[i]->set_bus_read(*this, FUNC(nuon_aries2_device::bus_read));
 		m_mpe[i]->set_bus_write(*this, FUNC(nuon_aries2_device::bus_write));
 		m_mpe[i]->set_display_fetching(*this, FUNC(nuon_aries2_device::display_fetching));
+		m_mpe[i]->set_display_hold(*this, FUNC(nuon_aries2_device::display_hold));
 	}
 	for (int i = 1; i < 3; i++)
 	{
