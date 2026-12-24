@@ -413,6 +413,8 @@ private:
 	uint32_t sector_id(uint32_t psn) const;
 	void read_sector(uint32_t psn, uint8_t *data);
 	uint32_t layer0_sectors() const;
+	void cd_frame();
+	void cd_subcode_q();
 	bool two_layers() const { return layer0_sectors() < m_disc->get_dvd_sector_count(); }
 	void buffer_sector();
 	uint16_t waiting() const;
@@ -474,6 +476,13 @@ private:
 	uint8_t m_dsp_irq[2]{};  // 4a, 4b
 	uint32_t m_psn = 0x2d000; // the sector under the pickup
 	uint8_t m_layer = 0;      // the layer in focus
+	// a CD: the frame under the pickup (00:00:00 is 0, the lead-in before
+	// it), its subcode Q, and which entry of the lead-in's table of
+	// contents comes next
+	int32_t m_cd_frame = -11000;
+	uint8_t m_cd_q[10]{};
+	uint8_t m_cd_toc_entry = 0;
+	uint8_t m_cd_divider = 0;
 
 	// A sector unit number is a bank (bits 8-9), an ECC block (bits 4-7, 0-12)
 	// and a sector in it (bits 0-3).  The player has one bank, 4Mbit of DRAM,
@@ -547,6 +556,10 @@ void n5xx_state::machine_start()
 	save_item(NAME(m_dsp_irq));
 	save_item(NAME(m_psn));
 	save_item(NAME(m_layer));
+	save_item(NAME(m_cd_frame));
+	save_item(NAME(m_cd_q));
+	save_item(NAME(m_cd_toc_entry));
+	save_item(NAME(m_cd_divider));
 	save_item(NAME(m_pll_md));
 	save_item(NAME(m_pll_mc));
 	save_item(NAME(m_pll_ml));
@@ -739,7 +752,14 @@ uint8_t n5xx_state::sic1_data_r(uint8_t reg)
 		}
 		return data;
 	}
-	case 0x4c: return 0x00;
+	case 0x4c: return 0x00; // bit 0: a bad subcode Q frame
+	case 0x50: case 0x51: case 0x52: case 0x53: case 0x54:
+	case 0x55: case 0x56: case 0x57: case 0x58: case 0x59:
+		// a CD's subcode Q: control and ADR, track, index (or point), the
+		// time in the track, zero, the absolute time (or the point's)
+		if (m_disc->exists() && m_disc->is_cd())
+			return m_cd_q[reg - 0x50];
+		break;
 	case 0x60: case 0x61: case 0x62: case 0x63:
 		return BIT(sector_id(m_psn), 8 * (0x63 - reg), 8);
 	case 0x70: return BIT(m_dram_raddr, 16, 5);
@@ -991,6 +1011,17 @@ void n5xx_state::buffer_sector()
 // pickup by whole turns, and lands where the spiral is at the new radius.
 void n5xx_state::track_jump(int tracks)
 {
+	if (m_disc->exists() && m_disc->is_cd())
+	{
+		// a CD's program area starts at radius 25mm, 1.6um a turn; a frame
+		// is about 17.3mm of track (1.3m/s)
+		constexpr double R0 = 25.0, PITCH = 1.6e-3, FRAME = 17.33;
+		double const r = std::sqrt(std::max(R0 * R0 + double(m_cd_frame) * PITCH * FRAME / std::numbers::pi, 1.0));
+		double const to = std::clamp(r + tracks * PITCH, 22.0, 58.0);
+		m_cd_frame = int32_t(std::floor((to * to - R0 * R0) * std::numbers::pi / (PITCH * FRAME)));
+		LOGSEEK("%.3f: track jump %d to CD frame %d\n", machine().time().as_double(), tracks, m_cd_frame);
+		return;
+	}
 	constexpr double R0 = 24.0, PITCH = 0.74e-3, SECTOR = 5.1455;
 	// on layer 1 the radius goes with the complement of the sector number
 	uint32_t const here = m_layer ? ~m_psn & 0xffffff : m_psn;
@@ -1000,6 +1031,78 @@ void n5xx_state::track_jump(int tracks)
 	uint32_t const there = uint32_t(std::clamp<int64_t>(psn, 0x20000, 0x26054f));
 	m_psn = m_layer ? ~there & 0xffffff : there;
 	LOGSEEK("%.3f: track jump %d to sector %x\n", machine().time().as_double(), tracks, m_psn);
+}
+
+// A CD frame passes the pickup: its subcode Q is ready (register 4b bit 7)
+void n5xx_state::cd_frame()
+{
+	m_cd_frame++;
+	cd_subcode_q();
+	m_dsp_irq[1] |= 0x80;
+	update_dsp_irq();
+}
+
+// Subcode Q, mode 1, for the frame under the pickup: in the lead-in the
+// table of contents (each track's start, then A0 the first track, A1 the
+// last and A2 the lead-out's start), each entry three times in turn; in the
+// program area and the lead-out the track, index and times
+void n5xx_state::cd_subcode_q()
+{
+	auto const bcd = [] (uint32_t v) { return uint8_t((v / 10) << 4 | (v % 10)); };
+	auto const msf = [&bcd] (uint8_t *q, uint32_t frames) { q[0] = bcd(frames / 4500); q[1] = bcd(frames / 75 % 60); q[2] = bcd(frames % 75); };
+	int const tracks = m_disc->get_last_track();
+	uint32_t const leadout = m_disc->get_track_start(0xaa) + 150;
+	auto const control = [this] (int track) { return uint8_t(m_disc->get_track_type(track) == cdrom_file::CD_TRACK_AUDIO ? 0x01 : 0x41); };
+	std::fill(std::begin(m_cd_q), std::end(m_cd_q), 0);
+	if (m_cd_frame < 0)
+	{
+		int const entry = m_cd_toc_entry++ / 3 % (tracks + 3);
+		uint32_t const t = uint32_t(m_cd_frame + 20000);
+		msf(&m_cd_q[3], t);
+		if (entry < tracks)
+		{
+			m_cd_q[0] = control(entry);
+			m_cd_q[2] = bcd(entry + 1);
+			msf(&m_cd_q[7], m_disc->get_track_start(entry) + 150);
+		}
+		else if (entry == tracks)
+		{
+			m_cd_q[0] = control(0);
+			m_cd_q[2] = 0xa0;
+			m_cd_q[7] = 0x01;
+		}
+		else if (entry == tracks + 1)
+		{
+			m_cd_q[0] = control(tracks - 1);
+			m_cd_q[2] = 0xa1;
+			m_cd_q[7] = bcd(tracks);
+		}
+		else
+		{
+			m_cd_q[0] = control(tracks - 1);
+			m_cd_q[2] = 0xa2;
+			msf(&m_cd_q[7], leadout);
+		}
+		return;
+	}
+	uint32_t const frame = uint32_t(m_cd_frame);
+	if (frame >= leadout)
+	{
+		m_cd_q[0] = control(tracks - 1);
+		m_cd_q[1] = 0xaa;
+		m_cd_q[2] = 0x01;
+		msf(&m_cd_q[3], frame - leadout);
+		msf(&m_cd_q[7], frame);
+		return;
+	}
+	uint32_t const lba = frame >= 150 ? frame - 150 : 0;
+	int const track = m_disc->get_track(lba);
+	uint32_t const start = m_disc->get_track_start(track) + 150;
+	m_cd_q[0] = control(track);
+	m_cd_q[1] = bcd(track + 1);
+	m_cd_q[2] = frame < start ? 0x00 : 0x01;
+	msf(&m_cd_q[3], frame < start ? start - frame : frame - start);
+	msf(&m_cd_q[7], frame);
 }
 
 // 8a/8b: the sectors descrambled and not yet sent, from the first one not
@@ -1118,6 +1221,16 @@ uint32_t n5xx_state::sector_edc(uint8_t const *header, uint8_t const *data)
 
 TIMER_CALLBACK_MEMBER(n5xx_state::sector_tick)
 {
+	if (m_disc->exists() && m_disc->is_cd())
+	{
+		// a CD turns out 75 frames a second at 1x: one every ninth tick
+		if (spindle_on() && focus_locked() && ++m_cd_divider >= 9)
+		{
+			m_cd_divider = 0;
+			cd_frame();
+		}
+		return;
+	}
 	if (spindle_on() && focus_locked())
 	{
 		m_psn++;
@@ -1278,7 +1391,13 @@ uint16_t n5xx_state::rfo_r()
 	if (!m_focus_sweep.is_never() && m_disc->exists())
 	{
 		attotime const since = machine().time() - m_focus_sweep;
-		if (since >= attotime::from_usec(5000) && since < attotime::from_usec(6500))
+		// a CD's peak is the broader and the higher
+		if (m_disc->is_cd())
+		{
+			if (since >= attotime::from_usec(5000) && since < attotime::from_usec(8000))
+				return 0x300;
+		}
+		else if (since >= attotime::from_usec(5000) && since < attotime::from_usec(6500))
 			return 0x260;
 	}
 	return 0x100;
