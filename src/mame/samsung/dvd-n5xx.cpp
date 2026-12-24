@@ -1086,8 +1086,12 @@ void n5xx_state::cd_raw_sector(uint32_t lba, uint8_t *sector)
 {
 	if (m_disc->get_track_type(m_disc->get_track(lba)) == cdrom_file::CD_TRACK_AUDIO)
 	{
+		// an image keeps the samples big-endian; on the disc a sample's
+		// low byte comes first
 		if (!m_disc->read_data(lba, sector, cdrom_file::CD_TRACK_RAW_DONTCARE))
 			std::fill_n(sector, CD_SECTOR, 0);
+		for (unsigned i = 0; i < CD_SECTOR; i += 2)
+			std::swap(sector[i], sector[i + 1]);
 		return;
 	}
 	cd_data_sector(lba, sector);
