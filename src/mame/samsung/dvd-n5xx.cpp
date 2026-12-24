@@ -311,8 +311,10 @@ Emulation status of the other chips
   KS999F (NIC7)     Partly: the host link; messages to the front controller complete, and the remote's keys
                     come back from it. See sally_r.
   S5L1454A (SIC1)   Partly: a model of what its servo reports back, enough for the MIC2 program's start-up
-                    and calibration, with the tray, the sled and the RF amplifier's trims; and of its data
-                    processor's buffer, filled from a DVD image (CHD), and the sectors it sends the NUON.
+                    and calibration, with the tray, the sled and the RF amplifier's trims, track and layer
+                    jumps; and of its data processor's buffer, filled from a DVD image (CHD) of one layer or
+                    two (taken to be on opposite track paths, the layer break at half the image), and the
+                    sectors it sends the NUON.
   S5L1462A (RIC1)   Only its serial registers are kept, for the model above.
 
 *************************************************************************/
@@ -338,8 +340,14 @@ Emulation status of the other chips
 #include <cmath>
 #include <numbers>
 
+#define LOG_SEEK (1U << 1) // track jumps
+#define LOG_DATA (1U << 2) // buffering and transfers to the NUON
+
 #define VERBOSE (0)
 #include "logmacro.h"
+
+#define LOGSEEK(...) LOGMASKED(LOG_SEEK, __VA_ARGS__)
+#define LOGDATA(...) LOGMASKED(LOG_DATA, __VA_ARGS__)
 
 
 namespace {
@@ -404,6 +412,8 @@ private:
 	void id_w(uint8_t reg, uint32_t id) { put_u32be(&m_sic1_reg[reg], id); }
 	uint32_t sector_id(uint32_t psn) const;
 	void read_sector(uint32_t psn, uint8_t *data);
+	uint32_t layer0_sectors() const;
+	bool two_layers() const { return layer0_sectors() < m_disc->get_dvd_sector_count(); }
 	void buffer_sector();
 	uint16_t waiting() const;
 	static uint16_t sector_iec(uint32_t id);
@@ -463,6 +473,7 @@ private:
 	uint8_t m_sic1_reg[0xa0]{};
 	uint8_t m_dsp_irq[2]{};  // 4a, 4b
 	uint32_t m_psn = 0x2d000; // the sector under the pickup
+	uint8_t m_layer = 0;      // the layer in focus
 
 	// A sector unit number is a bank (bits 8-9), an ECC block (bits 4-7, 0-12)
 	// and a sector in it (bits 0-3).  The player has one bank, 4Mbit of DRAM,
@@ -535,6 +546,7 @@ void n5xx_state::machine_start()
 	save_item(NAME(m_sic1_reg));
 	save_item(NAME(m_dsp_irq));
 	save_item(NAME(m_psn));
+	save_item(NAME(m_layer));
 	save_item(NAME(m_pll_md));
 	save_item(NAME(m_pll_mc));
 	save_item(NAME(m_pll_ml));
@@ -786,6 +798,7 @@ void n5xx_state::sic1_data_w(uint8_t reg, uint8_t data)
 			m_unit_t = m_unit_next = unit_r(0x34);
 			m_to_send = get_u16be(&m_sic1_reg[0x3a]);
 			m_sent = 0;
+			LOGDATA("%.3f: transfer of %d sectors from unit %03x\n", machine().time().as_double(), m_to_send, m_unit_t);
 			// 16 bytes a tick
 			attotime const period = attotime::from_nsec(BIT(m_sic1_reg[0x19], 2) ? 16 * 240 : 16 * 480);
 			m_transfer_timer->adjust(period, 0, period);
@@ -863,29 +876,64 @@ void n5xx_state::update_dsp_irq()
 // data or lead-out), bit 0 the layer
 uint32_t n5xx_state::sector_id(uint32_t psn) const
 {
-	uint32_t const end = 0x30000 + m_disc->get_dvd_sector_count();
+	uint32_t const sectors = m_disc->get_dvd_sector_count();
+	if (m_layer)
+	{
+		// layer 1 of an opposite track path disc: the complement of layer
+		// 0's numbers at the same radius, its data from the outside in
+		uint32_t const start = ~(0x30000 + layer0_sectors() - 1) & 0xffffff;
+		uint32_t const end = start + (sectors - layer0_sectors());
+		uint32_t const zone = (psn < start) ? 2 : (psn < end) ? 0 : 2;
+		return zone << 26 | 1 << 24 | (psn & 0xffffff);
+	}
+	uint32_t const end = 0x30000 + (two_layers() ? layer0_sectors() : sectors);
 	uint32_t const zone = (psn < 0x30000) ? 1 : (psn < end) ? 0 : 2;
 	return zone << 26 | (psn & 0xffffff);
 }
 
-// A disc image holds the data zone, from sector 30000.  The lead-in's control
-// data zone (2f200-2fdff) repeats a 16 sector block, whose first sector, the
-// physical format information, says how big the disc is: this makes up a
-// single-layer DVD-ROM's.
+// The sectors on layer 0: all of them on a single-layer disc; on a disc too
+// big for one layer (an image holds no layer break), half, in whole ECC
+// blocks
+uint32_t n5xx_state::layer0_sectors() const
+{
+	constexpr uint32_t ONE_LAYER = 0x26054f - 0x30000 + 1;
+	uint32_t const sectors = m_disc->get_dvd_sector_count();
+	return sectors <= ONE_LAYER ? sectors : ((sectors + 1) / 2 + 15) & ~15U;
+}
+
+// A disc image holds the data zone, from sector 30000 (on two layers, layer
+// 0's and then layer 1's).  The lead-in's control data zone (2f200-2fdff)
+// repeats a 16 sector block, whose first sector, the physical format
+// information, says how big the disc is: this makes up a DVD-ROM's, of one
+// layer or of two on opposite track paths.
 void n5xx_state::read_sector(uint32_t psn, uint8_t *data)
 {
 	std::fill_n(data, 0x800, 0);
 	uint32_t const sectors = m_disc->get_dvd_sector_count();
-	if (psn >= 0x30000 && psn - 0x30000 < sectors)
+	uint32_t const l0 = layer0_sectors();
+	if (m_layer)
+	{
+		uint32_t const start = ~(0x30000 + l0 - 1) & 0xffffff;
+		if (psn >= start && psn - start < sectors - l0)
+			m_disc->read_data(l0 + (psn - start), data, 0);
+	}
+	else if (psn >= 0x30000 && psn - 0x30000 < l0)
 		m_disc->read_data(psn - 0x30000, data, 0);
 	else if (psn >= 0x2f200 && psn < 0x2fe00 && (psn & 0x0f) == 0 && sectors)
 	{
 		data[0] = 0x01; // DVD-ROM, version 1
 		data[1] = 0x02; // 120mm, up to 10.08Mbps
-		data[2] = 0x01; // one layer, embossed
+		data[2] = two_layers() ? 0x31 : 0x01; // one layer or two (opposite track paths), embossed
 		data[3] = 0x00; // 0.267um a bit, 0.74um a track
 		put_u32be(&data[4], 0x30000); // the data zone
-		put_u32be(&data[8], 0x30000 + sectors - 1);
+		if (two_layers())
+		{
+			// its end on layer 1, and layer 0's end
+			put_u32be(&data[8], (~(0x30000 + l0 - 1) & 0xffffff) + (sectors - l0) - 1);
+			put_u32be(&data[12], 0x30000 + l0 - 1);
+		}
+		else
+			put_u32be(&data[8], 0x30000 + sectors - 1);
 	}
 }
 
@@ -900,6 +948,7 @@ void n5xx_state::buffer_sector()
 		if ((m_psn & 0x0f) != (m_unit_w & 0x0f))
 			return;
 		m_buffering = true;
+		LOGDATA("%.3f: buffering from sector %x into unit %03x\n", machine().time().as_double(), m_psn, m_unit_w);
 	}
 
 	uint16_t const unit = m_unit_w;
@@ -943,11 +992,14 @@ void n5xx_state::buffer_sector()
 void n5xx_state::track_jump(int tracks)
 {
 	constexpr double R0 = 24.0, PITCH = 0.74e-3, SECTOR = 5.1455;
-	double const r = std::sqrt(std::max(R0 * R0 + (double(m_psn) - 0x30000) * PITCH * SECTOR / std::numbers::pi, 1.0));
+	// on layer 1 the radius goes with the complement of the sector number
+	uint32_t const here = m_layer ? ~m_psn & 0xffffff : m_psn;
+	double const r = std::sqrt(std::max(R0 * R0 + (double(here) - 0x30000) * PITCH * SECTOR / std::numbers::pi, 1.0));
 	double const to = std::max(r + tracks * PITCH, 1.0);
 	int64_t const psn = 0x30000 + int64_t(std::floor((to * to - R0 * R0) * std::numbers::pi / (PITCH * SECTOR)));
-	m_psn = uint32_t(std::clamp<int64_t>(psn, 0x20000, 0x26054f));
-	LOG("track jump %d to sector %x\n", tracks, m_psn);
+	uint32_t const there = uint32_t(std::clamp<int64_t>(psn, 0x20000, 0x26054f));
+	m_psn = m_layer ? ~there & 0xffffff : there;
+	LOGSEEK("%.3f: track jump %d to sector %x\n", machine().time().as_double(), tracks, m_psn);
 }
 
 // 8a/8b: the sectors descrambled and not yet sent, from the first one not
@@ -1107,6 +1159,17 @@ void n5xx_state::sic1_servo_command(uint8_t command, uint16_t data)
 	case 0x01:
 		if (BIT(data, 15))
 			m_focus_sweep = machine().time();
+		break;
+
+	case 0x02:
+		// focus on (FONcmd): bit 15 (LYRX) picks the layer, and moving
+		// to the other one keeps the radius
+		if (two_layers() && BIT(data, 15) != m_layer)
+		{
+			m_layer = BIT(data, 15);
+			m_psn = ~m_psn & 0xffffff;
+			LOGSEEK("%.3f: layer jump to layer %d, sector %x\n", machine().time().as_double(), m_layer, m_psn);
+		}
 		break;
 
 	case 0x08:
