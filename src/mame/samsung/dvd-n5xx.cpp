@@ -243,7 +243,10 @@ Other NUON connections
   - GPIO 2 and 3 (the Serial Peripheral Bus, an I2C master) drive SCL and SDA to the KS24C021 EEPROM (address A0,
     write enabled) and the SAA7128H video encoder.
   - The coded data interface takes the disc's data from the S5L1454 (SIC1): CVDATA0-7, CVCLK (STROBE), CVREQ
-    (REQUEST) and CVENAB (DACK).
+    (REQUEST) and CVENAB (DACK). A DVD's sectors come from the S5L1454's buffer. For a CD the HAL puts the
+    interface in I2S mode and the S5L1454's CD output comes straight off the disc: frames of samples, or data
+    sectors still scrambled, a 16-bit word's high byte first. The player's program on MPE 1 puts the bytes back in
+    order, finds each sector's sync, descrambles it and takes the sectors it asked for.
   - The controller ports (CP_CLK, CP_DOUT1/2, CP_DIN1/2) go through a 74HC244 (JIC2), enabled by CP_ENA_B.
   - The audio interface drives SDAT0-2, SBCLK, SWCLK and SPDIF to the AK4382A and the digital outputs. The PLL1700
     (NIC13) makes the audio master clock, and the HAL sets its sample rate over GPIO 12-14 (MD, MC, ML).
@@ -291,7 +294,6 @@ Not known yet
     remote's), and 3B, which it sends at power-on and as a disc loads.
   - What most of the S5L1454's servo commands do. Its data processor's registers follow Samsung's datasheet; see
     sic1_data_r.
-  - The NUON's instruction ROM (its boot loader) and MPE 0's 16KB data ROM are not dumped.
 
 
 Emulation status of the other chips
@@ -314,7 +316,7 @@ Emulation status of the other chips
                     and calibration, with the tray, the sled and the RF amplifier's trims, track and layer
                     jumps; and of its data processor's buffer, filled from a DVD image (CHD) of one layer or
                     two (taken to be on opposite track paths, the layer break at half the image), and the
-                    sectors it sends the NUON.
+                    sectors it sends the NUON; for a CD image, each frame's subcode Q and the CD output.
   S5L1462A (RIC1)   Only its serial registers are kept, for the model above.
 
 *************************************************************************/
@@ -414,6 +416,8 @@ private:
 	void read_sector(uint32_t psn, uint8_t *data);
 	uint32_t layer0_sectors() const;
 	void cd_frame();
+	void cd_raw_sector(uint32_t lba, uint8_t *sector);
+	void cd_data_sector(uint32_t lba, uint8_t *sector);
 	void cd_subcode_q();
 	bool two_layers() const { return layer0_sectors() < m_disc->get_dvd_sector_count(); }
 	void buffer_sector();
@@ -422,6 +426,8 @@ private:
 	static uint32_t sector_edc(uint8_t const *header, uint8_t const *data);
 	TIMER_CALLBACK_MEMBER(transfer_tick);
 	emu_timer *m_transfer_timer = nullptr;
+	TIMER_CALLBACK_MEMBER(cd_output_tick);
+	emu_timer *m_cd_output_timer = nullptr;
 
 	// the deck: tray and sled
 	uint8_t host_port1_r();
@@ -483,6 +489,13 @@ private:
 	uint8_t m_cd_q[10]{};
 	uint8_t m_cd_toc_entry = 0;
 	uint8_t m_cd_divider = 0;
+	// a CD's output to the NUON (over I2S): whole sectors, 2352 bytes,
+	// 16 bytes at a time, far quicker than they come off the disc
+	static constexpr unsigned CD_SECTOR = 2352, CD_QUEUE = 8;
+	static constexpr attotime CD_OUTPUT_PERIOD = attotime::from_usec(20);
+	uint8_t m_cd_out[CD_QUEUE][CD_SECTOR]{};
+	uint8_t m_cd_out_head = 0, m_cd_out_count = 0;
+	uint16_t m_cd_out_pos = 0;
 
 	// A sector unit number is a bank (bits 8-9), an ECC block (bits 4-7, 0-12)
 	// and a sector in it (bits 0-3).  The player has one bank, 4Mbit of DRAM,
@@ -560,6 +573,10 @@ void n5xx_state::machine_start()
 	save_item(NAME(m_cd_q));
 	save_item(NAME(m_cd_toc_entry));
 	save_item(NAME(m_cd_divider));
+	save_item(NAME(m_cd_out));
+	save_item(NAME(m_cd_out_head));
+	save_item(NAME(m_cd_out_count));
+	save_item(NAME(m_cd_out_pos));
 	save_item(NAME(m_pll_md));
 	save_item(NAME(m_pll_mc));
 	save_item(NAME(m_pll_ml));
@@ -578,6 +595,7 @@ void n5xx_state::machine_start()
 	save_item(NAME(m_sending_size));
 	save_item(NAME(m_sent));
 	m_transfer_timer = timer_alloc(FUNC(n5xx_state::transfer_tick), this);
+	m_cd_output_timer = timer_alloc(FUNC(n5xx_state::cd_output_tick), this);
 	dsp_reset();
 	m_fg_timer->adjust(fg_period() / 2, 0);
 	save_item(NAME(m_tray));
@@ -1040,6 +1058,109 @@ void n5xx_state::cd_frame()
 	cd_subcode_q();
 	m_dsp_irq[1] |= 0x80;
 	update_dsp_irq();
+
+	// unmuted (register 1b bit 2), the frame's sector goes out whole
+	uint32_t const lba = m_cd_frame - 150;
+	if (BIT(m_sic1_reg[0x1b], 2) || m_cd_frame < 150 || lba >= m_disc->get_track_start(0xaa))
+		return;
+	if (m_cd_out_count == CD_QUEUE)
+	{
+		// the NUON fell behind: the oldest goes
+		m_cd_out_head = (m_cd_out_head + 1) % CD_QUEUE;
+		m_cd_out_count--;
+		m_cd_out_pos = 0;
+	}
+	cd_raw_sector(lba, m_cd_out[(m_cd_out_head + m_cd_out_count) % CD_QUEUE]);
+	m_cd_out_count++;
+	if (m_cd_output_timer->expire().is_never())
+		m_cd_output_timer->adjust(CD_OUTPUT_PERIOD, 0, CD_OUTPUT_PERIOD);
+}
+
+// A sector as it is on the disc: an audio track's samples, or a data
+// sector whole: the sync, the header (the absolute time in BCD, the mode),
+// and the data, which a mode 1 sector the image keeps only the data of
+// gets its EDC and ECC for; and all but the sync scrambled, as the drive's
+// CD-ROM decoder would undo but the N501's player does itself (MPE 1
+// descrambles what comes over I2S)
+void n5xx_state::cd_raw_sector(uint32_t lba, uint8_t *sector)
+{
+	if (m_disc->get_track_type(m_disc->get_track(lba)) == cdrom_file::CD_TRACK_AUDIO)
+	{
+		if (!m_disc->read_data(lba, sector, cdrom_file::CD_TRACK_RAW_DONTCARE))
+			std::fill_n(sector, CD_SECTOR, 0);
+		return;
+	}
+	cd_data_sector(lba, sector);
+	// the scrambler: x^15 + x + 1, from 1, least significant bit first
+	uint16_t lfsr = 1;
+	for (unsigned i = 12; i < CD_SECTOR; i++)
+	{
+		uint8_t mask = 0;
+		for (int b = 0; b < 8; b++)
+		{
+			mask |= (lfsr & 1) << b;
+			lfsr = (lfsr >> 1) | (((lfsr ^ (lfsr >> 1)) & 1) << 14);
+		}
+		sector[i] ^= mask;
+	}
+}
+
+void n5xx_state::cd_data_sector(uint32_t lba, uint8_t *sector)
+{
+	static uint8_t const sync[12] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+	auto const &track = m_disc->get_toc().tracks[m_disc->get_track(lba)];
+	std::fill_n(sector, CD_SECTOR, 0);
+	if (track.datasize == CD_SECTOR)
+	{
+		m_disc->read_data(lba, sector, cdrom_file::CD_TRACK_RAW_DONTCARE);
+		return;
+	}
+	std::copy(std::begin(sync), std::end(sync), sector);
+	put_u24be(&sector[12], cdrom_file::lba_to_msf(lba + 150));
+	bool const mode1 = track.trktype == cdrom_file::CD_TRACK_MODE1;
+	sector[15] = mode1 ? 1 : 2;
+	if (track.datasize > CD_SECTOR - 16)
+		return;
+	m_disc->read_data(lba, &sector[16], cdrom_file::CD_TRACK_RAW_DONTCARE);
+	if (mode1)
+	{
+		// the EDC: a CRC of everything before it, least significant bit first
+		uint32_t edc = 0;
+		for (int i = 0; i < 0x810; i++)
+		{
+			edc ^= sector[i];
+			for (int b = 0; b < 8; b++)
+				edc = (edc >> 1) ^ ((edc & 1) ? 0xd8018001 : 0);
+		}
+		put_u32le(&sector[0x810], edc);
+		cdrom_file::ecc_generate(sector);
+	}
+}
+
+// The CD output, 16 bytes at a time as the coded data interface has room;
+// each sector's first byte is the top of the sector
+TIMER_CALLBACK_MEMBER(n5xx_state::cd_output_tick)
+{
+	if (!m_cd_out_count)
+	{
+		m_cd_output_timer->adjust(attotime::never);
+		return;
+	}
+	if (!m_nuon->cdi_request())
+		return;
+	uint8_t const *const sector = m_cd_out[m_cd_out_head];
+	// I2S sends a 16-bit word's high byte first, the disc's second byte
+	uint8_t data[16];
+	for (unsigned i = 0; i < 16; i++)
+		data[i] = sector[m_cd_out_pos + (i ^ 1)];
+	m_nuon->cdi_write(data, 16, !m_cd_out_pos);
+	m_cd_out_pos += 16;
+	if (m_cd_out_pos == CD_SECTOR)
+	{
+		m_cd_out_pos = 0;
+		m_cd_out_head = (m_cd_out_head + 1) % CD_QUEUE;
+		m_cd_out_count--;
+	}
 }
 
 // Subcode Q, mode 1, for the frame under the pickup: in the lead-in the

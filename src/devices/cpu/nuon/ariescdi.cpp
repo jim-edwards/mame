@@ -19,8 +19,10 @@
       e0  flush: send what is left over, padded
     The configuration: bit 0 a soft reset, bit 1 enable, bits 2-4 the
     stream type (1 a program stream, 2 transport, 5-7 elementary streams),
-    bits 5-11 the MPE to send to, the rest the pins' polarities and
-    modes.
+    bits 5-11 the MPE to send to, 29 I2S mode, the rest the pins'
+    polarities and modes.  For a CD the N501's HAL sets I2S mode: the
+    drive's CD output comes in, and every byte of it goes on, past the
+    DVD section.
 
     Between the pins and the packing sits a section for DVD drives, with
     these registers:
@@ -90,6 +92,7 @@ constexpr int CONTROL_KILL_HEADER = 7;
 constexpr int CONFIG_RESET = 0;
 constexpr int CONFIG_ENABLE = 1;
 constexpr int CONFIG_STOP_BUS = 26;
+constexpr int CONFIG_I2S = 29;
 
 constexpr unsigned SECTOR_PAYLOAD = 2060; // a DVD sector's header and data, before the EDC
 
@@ -146,6 +149,13 @@ void nuon_aries2_device::cdi_write(const u8 *data, unsigned count, bool top)
 // matched, then pass the sector on or drop it
 void nuon_aries2_device::cdi_byte(u8 data, bool top)
 {
+	// in I2S mode (a CD) every byte goes on, the DVD section passed by
+	if (BIT(m_cdi_config, CONFIG_I2S))
+	{
+		if (BIT(m_cdi_config, CONFIG_ENABLE))
+			cdi_queue(data, top);
+		return;
+	}
 	if (top)
 		m_cdi_sector_pos = 0;
 	else if (m_cdi_sector_pos == SECTOR_NONE)
