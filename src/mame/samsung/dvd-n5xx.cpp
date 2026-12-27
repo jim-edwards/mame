@@ -247,6 +247,10 @@ Other NUON connections
     interface in I2S mode and the S5L1454's CD output comes straight off the disc: frames of samples, or data
     sectors still scrambled, a 16-bit word's high byte first. The player's program on MPE 1 puts the bytes back in
     order, finds each sector's sync, descrambles it and takes the sectors it asked for.
+  - The S5L1454's CD output reaches the NUON on its second audio input (GPIO 4-6), an I2S input. For a data CD the
+    HAL has the input pass what comes in to the coded data interface (ain2Special 7C); for an audio CD it has the
+    input send the samples to MPE 1 (ain2Special 0), which passes them on to the audio output and the screen's
+    visualizer. MAME sends the data to the coded data interface itself.
   - The controller ports (CP_CLK, CP_DOUT1/2, CP_DIN1/2) go through a 74HC244 (JIC2), enabled by CP_ENA_B.
   - The audio interface drives SDAT0-2, SBCLK, SWCLK and SPDIF to the AK4382A and the digital outputs. The PLL1700
     (NIC13) makes the audio master clock, and the HAL sets its sample rate over GPIO 12-14 (MD, MC, ML).
@@ -428,6 +432,8 @@ private:
 	emu_timer *m_transfer_timer = nullptr;
 	TIMER_CALLBACK_MEMBER(cd_output_tick);
 	emu_timer *m_cd_output_timer = nullptr;
+	TIMER_CALLBACK_MEMBER(cd_audio_tick);
+	emu_timer *m_cd_audio_timer = nullptr;
 
 	// the deck: tray and sled
 	uint8_t host_port1_r();
@@ -488,7 +494,7 @@ private:
 	int32_t m_cd_frame = -11000;
 	uint8_t m_cd_q[10]{};
 	uint8_t m_cd_toc_entry = 0;
-	uint8_t m_cd_divider = 0;
+	uint16_t m_cd_sample = 0;
 	// a CD's output to the NUON (over I2S): whole sectors, 2352 bytes,
 	// 16 bytes at a time, far quicker than they come off the disc
 	static constexpr unsigned CD_SECTOR = 2352, CD_QUEUE = 8;
@@ -496,6 +502,10 @@ private:
 	uint8_t m_cd_out[CD_QUEUE][CD_SECTOR]{};
 	uint8_t m_cd_out_head = 0, m_cd_out_count = 0;
 	uint16_t m_cd_out_pos = 0;
+	// and the same frame to the NUON's audio input 2 as it comes off the
+	// disc, a pair of 16-bit samples at 44.1kHz (silence when muted)
+	static constexpr unsigned CD_SAMPLES = CD_SECTOR / 4;
+	uint8_t m_cd_audio[CD_SECTOR]{};
 
 	// A sector unit number is a bank (bits 8-9), an ECC block (bits 4-7, 0-12)
 	// and a sector in it (bits 0-3).  The player has one bank, 4Mbit of DRAM,
@@ -572,11 +582,12 @@ void n5xx_state::machine_start()
 	save_item(NAME(m_cd_frame));
 	save_item(NAME(m_cd_q));
 	save_item(NAME(m_cd_toc_entry));
-	save_item(NAME(m_cd_divider));
+	save_item(NAME(m_cd_sample));
 	save_item(NAME(m_cd_out));
 	save_item(NAME(m_cd_out_head));
 	save_item(NAME(m_cd_out_count));
 	save_item(NAME(m_cd_out_pos));
+	save_item(NAME(m_cd_audio));
 	save_item(NAME(m_pll_md));
 	save_item(NAME(m_pll_mc));
 	save_item(NAME(m_pll_ml));
@@ -596,6 +607,7 @@ void n5xx_state::machine_start()
 	save_item(NAME(m_sent));
 	m_transfer_timer = timer_alloc(FUNC(n5xx_state::transfer_tick), this);
 	m_cd_output_timer = timer_alloc(FUNC(n5xx_state::cd_output_tick), this);
+	m_cd_audio_timer = timer_alloc(FUNC(n5xx_state::cd_audio_tick), this);
 	dsp_reset();
 	m_fg_timer->adjust(fg_period() / 2, 0);
 	save_item(NAME(m_tray));
@@ -1061,6 +1073,7 @@ void n5xx_state::cd_frame()
 
 	// unmuted (register 1b bit 2), the frame's sector goes out whole
 	uint32_t const lba = m_cd_frame - 150;
+	std::fill_n(m_cd_audio, CD_SECTOR, 0);
 	if (BIT(m_sic1_reg[0x1b], 2) || m_cd_frame < 150 || lba >= m_disc->get_track_start(0xaa))
 		return;
 	if (m_cd_out_count == CD_QUEUE)
@@ -1070,10 +1083,12 @@ void n5xx_state::cd_frame()
 		m_cd_out_count--;
 		m_cd_out_pos = 0;
 	}
-	cd_raw_sector(lba, m_cd_out[(m_cd_out_head + m_cd_out_count) % CD_QUEUE]);
+	uint8_t *const sector = m_cd_out[(m_cd_out_head + m_cd_out_count) % CD_QUEUE];
+	cd_raw_sector(lba, sector);
 	m_cd_out_count++;
 	if (m_cd_output_timer->expire().is_never())
 		m_cd_output_timer->adjust(CD_OUTPUT_PERIOD, 0, CD_OUTPUT_PERIOD);
+	std::copy_n(sector, CD_SECTOR, m_cd_audio);
 }
 
 // A sector as it is on the disc: an audio track's samples, or a data
@@ -1165,6 +1180,23 @@ TIMER_CALLBACK_MEMBER(n5xx_state::cd_output_tick)
 		m_cd_out_head = (m_cd_out_head + 1) % CD_QUEUE;
 		m_cd_out_count--;
 	}
+}
+
+// The CD's output clock, a pair of samples at 44.1kHz: each sample's low
+// byte first, the left channel first.  A frame takes 588 of them, 75 a
+// second at 1x.
+TIMER_CALLBACK_MEMBER(n5xx_state::cd_audio_tick)
+{
+	if (++m_cd_sample == CD_SAMPLES)
+	{
+		m_cd_sample = 0;
+		if (spindle_on() && focus_locked())
+			cd_frame();
+		else
+			std::fill_n(m_cd_audio, CD_SECTOR, 0);
+	}
+	uint8_t const *const pair = &m_cd_audio[m_cd_sample * 4];
+	m_nuon->audio_input(2, get_s16le(&pair[0]), get_s16le(&pair[2]));
 }
 
 // Subcode Q, mode 1, for the frame under the pickup: in the lead-in the
@@ -1346,16 +1378,12 @@ uint32_t n5xx_state::sector_edc(uint8_t const *header, uint8_t const *data)
 
 TIMER_CALLBACK_MEMBER(n5xx_state::sector_tick)
 {
-	if (m_disc->exists() && m_disc->is_cd())
-	{
-		// a CD turns out 75 frames a second at 1x: one every ninth tick
-		if (spindle_on() && focus_locked() && ++m_cd_divider >= 9)
-		{
-			m_cd_divider = 0;
-			cd_frame();
-		}
+	// a CD's frames come with its output clock
+	bool const cd = m_disc->exists() && m_disc->is_cd();
+	if (cd != !m_cd_audio_timer->expire().is_never())
+		m_cd_audio_timer->adjust(cd ? attotime::from_hz(44100) : attotime::never, 0, attotime::from_hz(44100));
+	if (cd)
 		return;
-	}
 	if (spindle_on() && focus_locked())
 	{
 		m_psn++;

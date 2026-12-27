@@ -60,6 +60,10 @@ public:
 	// in Hz; outputs 0 and 1 are the main left and right channels
 	void set_audio_clock(u32 clock);
 
+	// the audio inputs (ariesaudio.cpp): a pair of samples on channel 1
+	// or 2, as the board's serial source sends them
+	void audio_input(int channel, s16 left, s16 right);
+
 protected:
 	// device_t implementation
 	virtual void device_start() override ATTR_COLD;
@@ -170,6 +174,8 @@ private:
 	bool audio_running();
 	void audio_schedule();
 	TIMER_CALLBACK_MEMBER(audio_boundary);
+	bool audio_input_send(int channel);
+	TIMER_CALLBACK_MEMBER(audio_input_retry);
 	u32 &audio(u32 reg) { return m_io[2][reg & (IO_REGS - 1)]; }
 	u32 audio(u32 reg) const { return m_io[2][reg & (IO_REGS - 1)]; }
 
@@ -322,6 +328,9 @@ private:
 	u32 m_audio_pointer;           // the next fetch, from the base
 	bool m_audio_wrap_next;        // the next boundary is the end, not half way
 	u32 m_audio_clock;
+	emu_timer *m_ain_timer;
+	u32 m_ain_data[2];             // each input's last pair of samples
+	bool m_ain_waiting[2];         // and whether it is still to go
 };
 
 DECLARE_DEVICE_TYPE(NUON_ARIES2, nuon_aries2_device)

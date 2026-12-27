@@ -21,8 +21,8 @@
     stream type (1 a program stream, 2 transport, 5-7 elementary streams),
     bits 5-11 the MPE to send to, 29 I2S mode, the rest the pins'
     polarities and modes.  For a CD the N501's HAL sets I2S mode: the
-    drive's CD output comes in, and every byte of it goes on, past the
-    DVD section.
+    drive's CD output comes in (through audio input 2), and every byte of
+    it goes on, past the DVD section.
 
     Between the pins and the packing sits a section for DVD drives, with
     these registers:
