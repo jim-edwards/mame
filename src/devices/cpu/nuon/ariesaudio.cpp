@@ -30,6 +30,12 @@
     The sample rate is the audio clock (X_aclk, from the board) through
     the prescaler and the bit clock divider, over the sample period.
 
+    The output is the main left and right channels as the N501's DAC plays
+    them.  A 32-bit value goes out whole in a 64-clock period, and the DAC
+    takes its last 24 bits: the N501's MP3 and audio CD player puts 24-bit
+    samples there, with nothing in the top byte, and they play at their
+    full level.  16-bit values come out at full scale.
+
     TODO:
     - the surround, centre and IEC 958 outputs
     - samples written over the Communication Bus (ssData) and the buffer
@@ -37,6 +43,9 @@
     - the separate IEC 958 DMA channel, the FIFO, stall and skip, the
       extra wrap interrupt when the base is written
     - audio input
+    - the other periods and the data alignment (ssCtrl bit 28), and how the
+      DAC is set up for 16-bit samples (its format is the front
+      controller's to set)
 */
 
 #include "emu.h"
@@ -211,8 +220,9 @@ void nuon_aries2_device::sound_stream_update(sound_stream &stream)
 		}
 		else
 		{
-			stream.put(0, i, s32(sdram.read_dword(addr)) / 2147483648.0);
-			stream.put(1, i, s32(sdram.read_dword(addr + 4)) / 2147483648.0);
+			// the DAC takes the last 24 bits of each 32-bit value
+			stream.put_int(0, i, util::sext(sdram.read_dword(addr), 24), 0x800000);
+			stream.put_int(1, i, util::sext(sdram.read_dword(addr + 4), 24), 0x800000);
 		}
 		if (size)
 			m_audio_pointer = (m_audio_pointer + frame) & (size - 1);
