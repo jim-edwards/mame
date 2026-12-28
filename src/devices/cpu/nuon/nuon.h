@@ -358,6 +358,7 @@ private:
 	u8 m_dc_store_bytes;
 	u32 m_dc_open_row;     // the Main Bus SDRAM row the cache's last access left open
 	attotime m_dc_row_opened;
+	attotime m_dc_fill_end;    // when the last Main Bus line fill ended
 	u32 m_comm_tx[4], m_comm_rx[4];
 	u32 m_commctl;       // the read/write bits: receive disable, retry, lock, target
 	u8 m_comm_tx_info, m_comm_rx_info, m_comm_rx_source;

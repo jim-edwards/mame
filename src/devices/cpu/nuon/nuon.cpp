@@ -184,6 +184,7 @@ void nuon_mpe_device::device_start()
 	save_item(NAME(m_dc_store_bytes));
 	save_item(NAME(m_dc_open_row));
 	save_item(NAME(m_dc_row_opened));
+	save_item(NAME(m_dc_fill_end));
 	m_saved_write_count = 0;
 	save_item(STRUCT_MEMBER(m_saved_writes, reg));
 	save_item(STRUCT_MEMBER(m_saved_writes, port));
@@ -264,6 +265,7 @@ void nuon_mpe_device::reset_mpe()
 	m_dc_store_bytes = 0;
 	m_dc_open_row = ~0U;
 	m_dc_row_opened = attotime::zero;
+	m_dc_fill_end = attotime::zero;
 
 	// coming out of reset, MPE 0 runs its instruction ROM and the others
 	// stay halted; configa says which
