@@ -2,7 +2,7 @@
 // copyright-holders:James Edwards
 /**********************************************************************
 
-    NUON controller: a Polyface gamepad
+    NUON controllers: Polyface gamepads
 
 **********************************************************************/
 
@@ -15,5 +15,6 @@
 
 
 DECLARE_DEVICE_TYPE(NUON_GAMEPAD, device_nuon_control_port_interface)
+DECLARE_DEVICE_TYPE(NUON_LOGITECH_GAMEPAD, device_nuon_control_port_interface)
 
 #endif // MAME_BUS_NUON_CTRL_GAMEPAD_H

@@ -56,4 +56,5 @@ void nuon_control_port_device::reset_devices()
 void nuon_control_port_devices(device_slot_interface &device)
 {
 	device.option_add("gamepad", NUON_GAMEPAD);
+	device.option_add("logitech", NUON_LOGITECH_GAMEPAD);
 }

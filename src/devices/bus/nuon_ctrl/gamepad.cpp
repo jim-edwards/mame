@@ -2,7 +2,7 @@
 // copyright-holders:James Edwards
 /**********************************************************************
 
-    NUON controller: a Polyface gamepad
+    NUON controllers: Polyface gamepads
 
     Each command is one 32-bit word: the device's ID in bits 31-27 (0 for
     every device), an immediate write flag in bit 26 and a read flag in
@@ -17,13 +17,28 @@
     reports the conversion done).  Most answers are one or two data bytes
     in the upper bits followed by their CRC-16 (polynomial 8005).
 
-    The answers here are those of a gamepad with the Samsung controller's
-    buttons, as the Polyface adapters built for the N501 give them and the
-    N501's BIOS accepts.
+    The BIOS works out the device's properties (the CTRLR_ bits programs
+    see) from three bytes: the answer to an analog read of channel 0 and
+    those to the configuration and high switch commands.  It then reads
+    the switches, the analog channels 2-5 in turn and the quadrature
+    counters for every device, whatever it has.  Stick 1 is stored as its
+    reading less 80, with Y turned over (80 less the reading, so up is
+    positive), stick 2 as it is read, and the two quadrature bytes (X,
+    then Y) as they come.  Tempest 3000 moves its claw by the change in
+    the X count from one of its frames to the next.
+
+    Two devices: a gamepad with two sticks and a spinner, as the Polyface
+    adapters built for the N501 give them (the BIOS takes the properties
+    as 103f), and the Logitech gamepad for NUON: one analog stick and all
+    the buttons, 1f as an N501 reports a real one (its three bytes here
+    are ones the BIOS takes as 1f, not read from a real pad).  On an N501
+    a Logitech pad rests at about -6, +5 and reaches about 90 to 100 from
+    the middle.
 
     TODO:
     - several devices on one port, addressed by their IDs
-    - the analog sticks, spinners and other controller types
+    - other controller types (mice, wheels, throttles), and the real
+      controllers' own answers to the probe
 
 **********************************************************************/
 
@@ -56,30 +71,36 @@ enum : u8
 };
 
 // analog channels
-enum : u8 { CHANNEL_NONE = 0, CHANNEL_MODE = 1 };
+enum : u8 { CHANNEL_NONE = 0, CHANNEL_MODE = 1, CHANNEL_X1 = 2, CHANNEL_Y1 = 3, CHANNEL_X2 = 4, CHANNEL_Y2 = 5 };
 
 // the probe answer: a default configuration, version 11, type 3
 constexpr u32 PROBE = (1U << 31) | (11U << 24) | (3U << 16);
 
 constexpr u32 MAGIC = 0x4a554445;
 
-class nuon_gamepad_device : public device_t, public device_nuon_control_port_interface
+class nuon_gamepad_device_base : public device_t, public device_nuon_control_port_interface
 {
 public:
-	nuon_gamepad_device(machine_config const &mconfig, char const *tag, device_t *owner, u32 clock);
-
 	virtual bool exchange(bool command, u32 data, u32 &answer) override;
 	virtual void reset_device() override;
 
 protected:
+	// mode, config and high switches: the three bytes the BIOS takes the
+	// device's properties from
+	nuon_gamepad_device_base(machine_config const &mconfig, device_type type, char const *tag, device_t *owner, u32 clock, u8 mode, u8 config, u8 switches);
+
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
-	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
 
 private:
 	static u32 with_crc(u32 value, int bytes);
+	u8 analog(u8 channel) const;
 
 	required_ioport m_buttons;
+	optional_ioport_array<4> m_sticks;
+	optional_ioport m_spinner;
+
+	u8 const m_mode, m_config, m_switches;
 
 	bool m_branded;
 	u8 m_id;
@@ -88,7 +109,25 @@ private:
 	u16 m_state;
 };
 
-static INPUT_PORTS_START( nuon_gamepad )
+class nuon_gamepad_device : public nuon_gamepad_device_base
+{
+public:
+	nuon_gamepad_device(machine_config const &mconfig, char const *tag, device_t *owner, u32 clock);
+
+protected:
+	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
+};
+
+class nuon_logitech_device : public nuon_gamepad_device_base
+{
+public:
+	nuon_logitech_device(machine_config const &mconfig, char const *tag, device_t *owner, u32 clock);
+
+protected:
+	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
+};
+
+static INPUT_PORTS_START( nuon_buttons )
 	PORT_START("BUTTONS")
 	PORT_BIT( 0x0001, IP_ACTIVE_HIGH, IPT_BUTTON6 ) PORT_NAME("%p C Right")
 	PORT_BIT( 0x0002, IP_ACTIVE_HIGH, IPT_BUTTON5 ) PORT_NAME("%p C Up")
@@ -104,12 +143,45 @@ static INPUT_PORTS_START( nuon_gamepad )
 	PORT_BIT( 0x2000, IP_ACTIVE_HIGH, IPT_START )
 	PORT_BIT( 0x4000, IP_ACTIVE_HIGH, IPT_BUTTON1 ) PORT_NAME("%p A")
 	PORT_BIT( 0x8000, IP_ACTIVE_HIGH, IPT_BUTTON8 ) PORT_NAME("%p C Down")
+
+	// stick 1: the BIOS takes a low Y reading as up, and keeps 80 less it,
+	// so 0 would turn into full down
+	PORT_START("STICK0")
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_X ) PORT_SENSITIVITY(50) PORT_KEYDELTA(16)
+	PORT_START("STICK1")
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_Y ) PORT_MINMAX(0x01, 0xff) PORT_SENSITIVITY(50) PORT_KEYDELTA(16)
 INPUT_PORTS_END
 
-nuon_gamepad_device::nuon_gamepad_device(machine_config const &mconfig, char const *tag, device_t *owner, u32 clock)
-	: device_t(mconfig, NUON_GAMEPAD, tag, owner, clock)
+static INPUT_PORTS_START( nuon_gamepad )
+	PORT_INCLUDE( nuon_buttons )
+
+	PORT_START("STICK2")
+	PORT_BIT( 0xff, 0x80, IPT_AD_STICK_Z ) PORT_NAME("%p Stick 2 X") PORT_SENSITIVITY(50) PORT_KEYDELTA(16)
+	PORT_START("STICK3")
+	PORT_BIT( 0xff, 0x80, IPT_PADDLE_V ) PORT_NAME("%p Stick 2 Y") PORT_SENSITIVITY(50) PORT_KEYDELTA(16)
+
+	PORT_START("SPINNER")
+	PORT_BIT( 0xff, 0x00, IPT_DIAL ) PORT_SENSITIVITY(50) PORT_KEYDELTA(8)
+INPUT_PORTS_END
+
+static INPUT_PORTS_START( nuon_logitech )
+	PORT_INCLUDE( nuon_buttons )
+INPUT_PORTS_END
+
+nuon_gamepad_device_base::nuon_gamepad_device_base(machine_config const &mconfig, device_type type, char const *tag, device_t *owner, u32 clock, u8 mode, u8 config, u8 switches)
+	: device_t(mconfig, type, tag, owner, clock)
 	, device_nuon_control_port_interface(mconfig, *this)
 	, m_buttons(*this, "BUTTONS")
+	, m_sticks(*this, "STICK%u", 0U)
+	, m_spinner(*this, "SPINNER")
+	, m_mode(mode)
+	, m_config(config)
+	, m_switches(switches)
+{
+}
+
+nuon_gamepad_device::nuon_gamepad_device(machine_config const &mconfig, char const *tag, device_t *owner, u32 clock)
+	: nuon_gamepad_device_base(mconfig, NUON_GAMEPAD, tag, owner, clock, 0x9d, 0xc0, 0xc0)
 {
 }
 
@@ -118,7 +190,17 @@ ioport_constructor nuon_gamepad_device::device_input_ports() const
 	return INPUT_PORTS_NAME(nuon_gamepad);
 }
 
-void nuon_gamepad_device::device_start()
+nuon_logitech_device::nuon_logitech_device(machine_config const &mconfig, char const *tag, device_t *owner, u32 clock)
+	: nuon_gamepad_device_base(mconfig, NUON_LOGITECH_GAMEPAD, tag, owner, clock, 0xb9, 0x80, 0x80)
+{
+}
+
+ioport_constructor nuon_logitech_device::device_input_ports() const
+{
+	return INPUT_PORTS_NAME(nuon_logitech);
+}
+
+void nuon_gamepad_device_base::device_start()
 {
 	save_item(NAME(m_branded));
 	save_item(NAME(m_id));
@@ -127,12 +209,12 @@ void nuon_gamepad_device::device_start()
 	save_item(NAME(m_state));
 }
 
-void nuon_gamepad_device::device_reset()
+void nuon_gamepad_device_base::device_reset()
 {
 	reset_device();
 }
 
-void nuon_gamepad_device::reset_device()
+void nuon_gamepad_device_base::reset_device()
 {
 	m_branded = false;
 	m_id = 0;
@@ -142,7 +224,7 @@ void nuon_gamepad_device::reset_device()
 }
 
 // the value's bytes at the top, then their CRC-16
-u32 nuon_gamepad_device::with_crc(u32 value, int bytes)
+u32 nuon_gamepad_device_base::with_crc(u32 value, int bytes)
 {
 	u16 crc = 0;
 	u32 word = 0;
@@ -157,7 +239,15 @@ u32 nuon_gamepad_device::with_crc(u32 value, int bytes)
 	return word | (u32(crc) << ((2 - bytes) * 8));
 }
 
-bool nuon_gamepad_device::exchange(bool command, u32 data, u32 &answer)
+// a channel's reading: the middle of the range for a control the device
+// does not have
+u8 nuon_gamepad_device_base::analog(u8 channel) const
+{
+	unsigned const stick = channel - CHANNEL_X1;
+	return (stick < m_sticks.size() && m_sticks[stick]) ? m_sticks[stick]->read() : 0x80;
+}
+
+bool nuon_gamepad_device_base::exchange(bool command, u32 data, u32 &answer)
 {
 	u8 const to = BIT(data, 27, 5);
 	bool const read = BIT(data, 25);
@@ -231,10 +321,10 @@ bool nuon_gamepad_device::exchange(bool command, u32 data, u32 &answer)
 		m_atod_done = true;
 		return false;
 	case CMD_ANALOG:
-		// no analog controls: the device's mode, or the middle of the range
+		// the device's mode, or a reading
 		if (count != 1 || arg)
 			return false;
-		answer = with_crc(m_channel <= CHANNEL_MODE ? 0x9d : 0x80, 1);
+		answer = with_crc(m_channel <= CHANNEL_MODE ? m_mode : analog(m_channel), 1);
 		return true;
 	case CMD_ADD_REQUEST:
 		if (!read)
@@ -246,7 +336,7 @@ bool nuon_gamepad_device::exchange(bool command, u32 data, u32 &answer)
 	case CMD_SWITCH_HIGH:
 		if (count != 1 || arg)
 			return false;
-		answer = with_crc(0xc0, 1);
+		answer = with_crc(cmd == CMD_CONFIG ? m_config : m_switches, 1);
 		return true;
 	case CMD_SWITCH_LOW:
 		if (count != 2 || arg)
@@ -254,9 +344,10 @@ bool nuon_gamepad_device::exchange(bool command, u32 data, u32 &answer)
 		answer = with_crc(0x0080 | m_buttons->read(), 2);
 		return true;
 	case CMD_QUAD_X:
+		// the quadrature counts, X and Y
 		if (count != 2 || arg)
 			return false;
-		answer = with_crc(0, 1);
+		answer = with_crc(m_spinner ? m_spinner->read() << 8 : 0, 2);
 		return true;
 	}
 	return false;
@@ -265,4 +356,5 @@ bool nuon_gamepad_device::exchange(bool command, u32 data, u32 &answer)
 } // anonymous namespace
 
 
-DEFINE_DEVICE_TYPE_PRIVATE(NUON_GAMEPAD, device_nuon_control_port_interface, nuon_gamepad_device, "nuon_gamepad", "NUON gamepad")
+DEFINE_DEVICE_TYPE_PRIVATE(NUON_GAMEPAD, device_nuon_control_port_interface, nuon_gamepad_device, "nuon_gamepad", "NUON gamepad (two sticks and a spinner)")
+DEFINE_DEVICE_TYPE_PRIVATE(NUON_LOGITECH_GAMEPAD, device_nuon_control_port_interface, nuon_logitech_device, "nuon_logitech", "Logitech Gamepad for NUON")
