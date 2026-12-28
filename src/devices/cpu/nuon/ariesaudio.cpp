@@ -48,7 +48,10 @@
     them.  A 32-bit value goes out whole in a 64-clock period, and the DAC
     takes its last 24 bits: the N501's MP3 and audio CD player puts 24-bit
     samples there, with nothing in the top byte, and they play at their
-    full level.  16-bit values come out at full scale.
+    full level.  A 16-bit value plays at the same level as a 32-bit one
+    with the same sample in bits 23-8, the first of each pair left.  The
+    left/right mute silences the DAC, not IEC 958, and the N501's BIOS sets
+    it when it starts a program (its _AudioMute leaves it alone).
 
     TODO:
     - the surround, centre and IEC 958 outputs
@@ -60,9 +63,9 @@
       them; and whether they start off at reset (taken to)
     - input 2's path to the coded data interface: the board sends the
       drive's data there itself
-    - the other periods and the data alignment (ssCtrl bit 28), and how the
-      DAC is set up for 16-bit samples (its format is the front
-      controller's to set)
+    - the other periods and the data alignment (ssCtrl bit 28)
+    - DMA turned off: the outputs go on playing the last 32 bytes fetched,
+      over and over; silence here
 */
 
 #include "emu.h"
