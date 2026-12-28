@@ -115,6 +115,9 @@ private:
 	u32 video_out_read(u8 from, u32 reg);
 	bool display_fetching(u8 mpe, const attotime &since);
 	u32 display_hold(u8 mpe);
+	bool display_window(u64 tick, u32 &h);
+	u32 display_hold_at(u64 tick);
+	u32 display_dma_hold(const attotime &start, u32 bus, u32 longs, bool read);
 	void video_out_write(u32 reg, u32 data);
 	void video_out_write_mode2(u32 packed);
 	bool dmac_command(u32 command, u32 &result);

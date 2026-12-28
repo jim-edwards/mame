@@ -182,6 +182,15 @@ constexpr u32 ACTIVE_VSTART = 0x17;
 constexpr u32 FETCH_FROM = 16;
 constexpr u32 FETCH_TO = 2872;
 
+// against a Main Bus transfer: the longs it moves before the display can
+// have the bus, how often a fetch of the display's falls due (and the tick
+// of the round it does), how many it can put off without catching up, and
+// the ticks it then takes for those it put off, as a base and a fetch, for
+// a write and a read
+constexpr u32 DMA_CHUNK = 32;
+constexpr u32 FETCH_DUE_EVERY = 16, FETCH_DUE_AT = 8, FETCH_SLACK = 1;
+constexpr u32 CATCH_UP_BASE[2] = { 8, 4 }, CATCH_UP_FETCH[2] = { 8, 10 };
+
 // the register each mode 2 number writes (mode 1 address), or ~0 for
 // numbers with no register; 0x01 and 0x03 are the second parts of
 // vidCtrl and pixHscale
@@ -280,22 +289,106 @@ bool nuon_aries2_device::display_fetching(u8 mpe, const attotime &since)
 // bus more often.
 u32 nuon_aries2_device::display_hold(u8 mpe)
 {
+	return display_hold_at(m_mpe[mpe]->local_time().as_ticks(clock() / 2));
+}
+
+// whether the main channel's fetch has the bus at a tick, and the tick of
+// the line
+bool nuon_aries2_device::display_window(u64 tick, u32 &h)
+{
+	if (!BIT(vdg(VID_CTRL), CTRL_MAIN_ON))
+		return false;
+	u64 const hlen = video_hlen();
+	u32 const vlen = video_vlen();
+	u32 const l = (tick / hlen) % vlen;
+	h = tick % hlen;
+	u32 const field_line = l < (vlen + 1) / 2 ? l : l - (vlen + 1) / 2;
+	return field_line >= ACTIVE_VSTART && field_line < ACTIVE_VSTART + 240
+			&& h >= ACTIVE_HSTART + FETCH_FROM && h < ACTIVE_HSTART + FETCH_TO;
+}
+
+u32 nuon_aries2_device::display_hold_at(u64 tick)
+{
 	static u8 const hold[64] = {
 		0, 0, 14, 11, 6, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0,
 		0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
 		0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
 		0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0 };
+	u32 h;
+	if (!display_window(tick, h))
+		return 0;
+	return hold[(h - ACTIVE_HSTART) % 64];
+}
+
+// The ticks the display adds to a Main Bus transfer of so many longs that
+// has the bus for so many ticks from a time.  A read waits for a fetch
+// under way, as a cache fill does.  Then the transfer keeps the bus for
+// each 32 longs while the display's fetches that fall due wait; between
+// one 32 and the next the display has the bus for all but one of those
+// it has put off, and for those that fall due while it does.  So a long
+// transfer in the picture takes up to twice as long as in blanking
+// (nuon-probe's dmaplace tests).
+u32 nuon_aries2_device::display_dma_hold(const attotime &start, u32 bus, u32 longs, bool read)
+{
 	if (!BIT(vdg(VID_CTRL), CTRL_MAIN_ON))
 		return 0;
 	u64 const hlen = video_hlen();
-	u32 const vlen = video_vlen();
-	u64 const now = m_mpe[mpe]->local_time().as_ticks(clock() / 2);
-	u32 const l = (now / hlen) % vlen, h = now % hlen;
-	u32 const field_line = l < (vlen + 1) / 2 ? l : l - (vlen + 1) / 2;
-	if (field_line < ACTIVE_VSTART || field_line >= ACTIVE_VSTART + 240
-			|| h < ACTIVE_HSTART + FETCH_FROM || h >= ACTIVE_HSTART + FETCH_TO)
-		return 0;
-	return hold[(h - ACTIVE_HSTART) % 64];
+	// the display's fetches that fall due after one tick, up to and with
+	// another: every 16 ticks from the window's start, in the picture
+	auto const due = [this, hlen] (u64 after, u64 upto)
+	{
+		u32 n = 0;
+		for (u64 f = after + 1; f <= upto; )
+		{
+			u32 h;
+			if (!display_window(f, h))
+			{
+				// on to this line's window, or the next line's
+				f += (h < ACTIVE_HSTART + FETCH_FROM ? 0 : hlen) + ACTIVE_HSTART + FETCH_FROM - h;
+				continue;
+			}
+			u32 const wait = (FETCH_DUE_EVERY - (h - ACTIVE_HSTART - FETCH_DUE_AT) % FETCH_DUE_EVERY) % FETCH_DUE_EVERY;
+			if (wait)
+			{
+				f += wait;
+				continue;
+			}
+			n++;
+			f += FETCH_DUE_EVERY;
+		}
+		return n;
+	};
+
+	u64 const from = start.as_ticks(clock() / 2);
+	u64 t = from;
+	if (read)
+		t += display_hold_at(t);
+	u32 const chunks = std::max<u32>(1, (longs + DMA_CHUNK - 1) / DMA_CHUNK);
+	u32 put_off = 0;
+	for (u32 i = 0; i < chunks; i++)
+	{
+		u64 const begin = t;
+		t += bus * (i + 1) / chunks - bus * i / chunks;
+		put_off += due(begin, t);
+		if (i < chunks - 1 && put_off > FETCH_SLACK)
+		{
+			// the display's turn, with the fetches that fall due before it
+			// ends (a fetch takes less than the time between them)
+			u32 const owed = put_off - FETCH_SLACK;
+			u32 fetches = owed, took;
+			for (;;)
+			{
+				took = CATCH_UP_BASE[read] + CATCH_UP_FETCH[read] * fetches;
+				u32 const all = owed + due(t, t + took);
+				if (all == fetches)
+					break;
+				fetches = all;
+			}
+			t += took;
+			put_off = FETCH_SLACK;
+		}
+	}
+	return t - from - bus;
 }
 
 void nuon_aries2_device::video_out_write(u32 reg, u32 data)
