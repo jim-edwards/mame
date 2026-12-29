@@ -117,6 +117,7 @@ private:
 	u32 display_hold(u8 mpe, bool soon);
 	bool display_window(u64 tick, u32 &h);
 	bool display_wide();
+	int display_taps();
 	bool display_band_line(u64 tick);
 	u32 display_hold_at(u64 tick);
 	u32 sdram_fill(u8 mpe, bool system);

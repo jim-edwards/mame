@@ -103,9 +103,12 @@
       count from the picture's left edge), more than one highlight band
       in a field, the FIFO registers
     - screen timing from the video registers
-    - how the fetch holds the Main Bus with 8 or 4-bit pixels, the overlay
-      or an MPEG frame (only 16 and 32-bit main channels, 720 pixels wide,
-      are measured), and the hold every 8 lines that a 32-bit one adds
+    - how the fetch holds the Main Bus with the overlay or an MPEG frame
+      (only 16 and 32-bit main channels, 720 pixels wide, are measured; the
+      probe's attempt at an overlay through _VidConfig was refused), the
+      hold every 8 lines with other maps than the probe's, and 32-bit
+      pixels through the 4-tap filter, which hold the bus up more in the
+      first field than in the second
 */
 
 #include "emu.h"
@@ -186,15 +189,16 @@ constexpr u32 ACTIVE_VSTART = 0x17;
 constexpr u32 FETCH_FROM = 16;
 constexpr u32 FETCH_TO = 2872;
 
-// how often a fetch of the display's falls due, with 16-bit and 32-bit
-// pixels, and the tick of the round it does
-constexpr u32 FETCH_DUE_EVERY[2] = { 32, 16 }, FETCH_DUE_AT = 8;
+// how often a fetch of the display's falls due against a transfer, by the
+// bytes it fetches for a pixel (2, 4, 8 or 16: a 16 or 32-bit pixel, from
+// each of the vertical filter's taps), and the tick of the round it does
+constexpr u32 FETCH_DUE_EVERY[4] = { 48, 32, 16, 14 }, FETCH_DUE_AT = 8;
 
 // against a Main Bus transfer: the longs it moves before the display can
-// have the bus (with 16-bit and 32-bit pixels), how many fetches it can put
+// have the bus (by the bytes a pixel, as above), how many fetches it can put
 // off without catching up, and the ticks it then takes for those it put
 // off, as a base and tenths of a tick a fetch, for a write and a read
-constexpr u32 DMA_CHUNK[2] = { 24, 32 };
+constexpr u32 DMA_CHUNK[4] = { 24, 24, 32, 32 };
 constexpr u32 FETCH_SLACK = 1;
 // the ticks a read takes to open the SDRAM row the display's fetches have
 // closed since the bus was last free, in blanking as in the picture
@@ -301,12 +305,14 @@ bool nuon_aries2_device::display_fetching(u8 mpe, const attotime &since)
 // The ticks a Main Bus line fill starting at an MPE's time waits for the
 // display.  In a line of the picture the main channel's fetch takes the bus
 // every 16 ticks with 32-bit pixels and every 32 with 16-bit ones, from a
-// little after the window starts to a little before it ends, and a fill
-// waits for it as these tables have, by its start's tick from the window's
-// start; one fetch in 64 ticks holds a fill about 3 ticks longer (with
-// 16-bit pixels, about half the time).  Measured with pictures 720 pixels
-// wide (nuon-probe's vidmap tests, runs 19 and 34), leaving out the first
-// 60 ticks or so, where the fetch takes the bus more often.
+// little after the window starts to a little before it ends, for longer
+// the more taps its vertical filter has, and a fill waits for it as these
+// tables have, by its start's tick from the window's start; one fetch in
+// 64 ticks holds a fill longer.  With 32-bit pixels through the 4-tap
+// filter the display has the bus nearly all the time.  Measured with
+// pictures 720 pixels wide (nuon-probe's vidmap tests, runs 19, 34 and
+// 42), leaving out the first 60 ticks or so, where the fetch takes the bus
+// more often.
 // A fill soon after the last one (see nuoncache.cpp) is held at most
 // HOLD_SOON_MAX, and in a line where the fetch does more (see
 // display_band_line) BAND_MISS more, or BAND_MISS_SOON soon after another.
@@ -364,43 +370,83 @@ bool nuon_aries2_device::display_band_line(u64 tick)
 	return (2 * line + 2) % 16 == 0;
 }
 
+// the main channel's vertical filter, as an index: none, 2-tap or 4-tap
+int nuon_aries2_device::display_taps()
+{
+	switch (BIT(m_dmac_channel[0][CHANNEL_COLUMNS], 13, 3))
+	{
+	case 2: return 1;
+	case 7: return 2;
+	default: return 0;
+	}
+}
+
 u32 nuon_aries2_device::display_hold_at(u64 tick)
 {
-	static u8 const hold[2][64] = {
+	// by the vertical filter (none, 2-tap, 4-tap) and the pixels (16 and
+	// 32-bit)
+	static u8 const hold[3][2][64] = {
 		{
-			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-			0, 0, 14, 8, 3, 9, 8, 7, 6, 5, 4, 3, 2, 0, 0, 0,
-			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-			0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0 },
+			{
+				0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				0, 0, 0, 0, 3, 6, 0, 4, 0, 2, 0, 0, 0, 0, 0, 0,
+				0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				0, 0, 0, 0, 0, 6, 5, 4, 0, 0, 1, 0, 0, 0, 0, 0 },
+			{
+				0, 0, 10, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0,
+				0, 0, 10, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				0, 0, 10, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				0, 0, 10, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
 		{
-			0, 0, 14, 11, 6, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0,
-			0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
-			0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
-			0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0 } };
+			{
+				0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				0, 0, 14, 8, 3, 9, 8, 7, 6, 5, 4, 3, 2, 0, 0, 0,
+				0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0 },
+			{
+				0, 0, 14, 11, 6, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0,
+				0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
+				0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
+				0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0 } },
+		{
+			{
+				3, 3, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				0, 0, 22, 7, 6, 14, 16, 15, 14, 12, 15, 9, 10, 9, 6, 7,
+				4, 5, 2, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				0, 0, 22, 4, 3, 14, 13, 12, 11, 10, 11, 10, 8, 6, 5, 4 },
+			{
+				45, 78, 65, 62, 50, 57, 60, 60, 39, 44, 63, 62, 64, 57, 34, 42,
+				50, 48, 52, 67, 64, 46, 37, 55, 74, 46, 69, 66, 58, 48, 65, 43,
+				55, 68, 41, 48, 63, 55, 68, 60, 62, 82, 74, 46, 64, 42, 34, 54,
+				34, 33, 37, 69, 44, 59, 48, 60, 39, 40, 69, 44, 64, 69, 38, 43 } } };
 	u32 h;
 	if (!display_window(tick, h))
 		return 0;
-	return hold[display_wide()][(h - ACTIVE_HSTART) % 64];
+	return hold[display_taps()][display_wide()][(h - ACTIVE_HSTART) % 64];
 }
 
 // The ticks the display adds to a Main Bus transfer of so many longs that
 // has the bus for so many ticks from a time, the bus having been free
 // since another.  A read waits for a fetch under way, as a cache fill
 // does, and opens the SDRAM row again if the display has fetched since.
-// Then the transfer keeps the bus for each 32 longs (24 with 16-bit
-// pixels) while the display's fetches that fall due wait; between one
-// part and the next the display has the bus for all but one of those it
-// has put off, and for those that fall due while it does.  So a long
-// transfer in the picture takes up to twice as long as in blanking with
-// 32-bit pixels, and up to 1.4 times with 16-bit ones (nuon-probe's
-// dmaplace tests, runs 29 and 34).
+// Then the transfer keeps the bus for each 32 longs (24 with fewer bytes a
+// pixel) while the display's fetches that fall due wait; between one part
+// and the next the display has the bus for all but one of those it has put
+// off, and for those that fall due while it does.  The fetches fall due
+// the more often the more bytes the display reads a pixel (its size times
+// the filter's taps), so a long transfer in the picture takes up to twice
+// as long as in blanking with 32-bit pixels through the 2-tap filter, 1.4
+// times with 16-bit ones, and three times with 32-bit ones through the
+// 4-tap filter (nuon-probe's dmaplace and dmaline tests, runs 29, 34 and
+// 42).
 u32 nuon_aries2_device::display_dma_hold(const attotime &start, const attotime &since, u32 bus, u32 longs, bool read)
 {
 	if (!BIT(vdg(VID_CTRL), CTRL_MAIN_ON))
 		return 0;
 	u64 const hlen = video_hlen();
 	bool const wide = display_wide();
-	u32 const every = FETCH_DUE_EVERY[wide], chunk = DMA_CHUNK[wide];
+	int const bytes = display_taps() + (wide ? 1 : 0); // 2 << bytes a pixel
+	u32 const every = FETCH_DUE_EVERY[bytes], chunk = DMA_CHUNK[bytes];
 	// the display's fetches that fall due after one tick, up to and with
 	// another: every 16 or 32 ticks from the window's start, in the picture
 	auto const due = [this, hlen, every] (u64 after, u64 upto)
@@ -449,13 +495,16 @@ u32 nuon_aries2_device::display_dma_hold(const attotime &start, const attotime &
 			// ends (a fetch takes less than the time between them)
 			u32 const owed = put_off - FETCH_SLACK;
 			u32 fetches = owed, took;
-			for (;;)
+			// (a fetch can take longer than the time between them, with the
+			// 4-tap filter and 32-bit pixels: the display then has the bus
+			// almost all the time, and this stops after a few turns)
+			for (int turn = 0; ; turn++)
 			{
 				took = CATCH_UP_BASE[read] + CATCH_UP_FETCH[read] * fetches / 10;
 				if (wide && display_band_line(t))
 					took += BAND_CATCH_UP;
 				u32 const all = owed + due(t, t + took);
-				if (all == fetches)
+				if (all == fetches || turn == 8)
 					break;
 				fetches = all;
 			}
