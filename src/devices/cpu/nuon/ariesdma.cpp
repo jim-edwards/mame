@@ -77,6 +77,15 @@
     SDRAM longs it fills, which overstates it.  The display does not hold
     up the Other Bus, and the MPEs all see it the same way (run 30).
 
+    Cache fills share SDRAM with the transfers there: a fill waits for the
+    end of the part of a transfer under way (16 longs of a Main Bus one, 8
+    of one with System Bus SDRAM) and puts the transfer back 10 or 45
+    ticks, and a Main Bus transfer waits up to 20 ticks for a fill under
+    way.  Fitted to MPE 1's transfers against MPE 0 missing without a
+    break (nuon-probe's vsmiss tests, run 38): long reads from System Bus
+    SDRAM take up to twice as long, Other Bus writes into another MPE's
+    memory are not held up.
+
     An Other Bus transfer alone is done in 23 or 16 ticks and 1.75 a long
     (otherplace, run 31, with the runner off the buses: until then other
     traffic held about half of them up by up to 75 ticks), and the bus
@@ -93,8 +102,10 @@
     commands as fast as pending allows.
 
     TODO:
-    - contention from the other units on the buses, such as MPE cache
-      fills on the Other Bus
+    - contention from the other units on the buses; between cache fills
+      and transfers it is fitted to one MPE missing against another's
+      transfers, and short writes into MPE memory then come out much
+      slower on the player now and then, for a reason not known
     - linear Main Bus transfers a little over 100 ticks slower than the
       rest now and then, in the picture
     - pixel transfer timing on a busy bus (one at a time was measured),
@@ -124,6 +135,13 @@ namespace {
 struct dma_cost { u32 base, per_long, tail, recovery; };
 // a Main Bus linear transfer's ticks before it has the bus
 u32 const MAIN_READ_LATENCY = 8, MAIN_WRITE_LATENCY = 4;
+// against cache fills from Main Bus and System Bus SDRAM: the longs a
+// transfer moves before a fill can have the SDRAM, the ticks a fill that
+// comes in then puts the transfer back, and the ticks a fill keeps a
+// transfer from starting
+u32 const SDRAM_PART[2] = { 16, 8 };
+u32 const SDRAM_FILL_HOLD[2] = { 10, 45 };
+u32 const SDRAM_FILL_BLOCK[2] = { 20, 0 };
 // a pixel read's ticks more than a linear one of as many longs
 u32 const PIXEL_READ_EXTRA = 1;
 dma_cost const DMA_COST[2][2] = {
@@ -254,7 +272,13 @@ attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command, bo
 		// the data moves now; the MPE sees the transfer finish when the bus
 		// would have, after the ones before it
 		dma_cost const &cost = kind == 3 ? DMA_PIXEL_COST[with_z][read] : DMA_COST[other_bus][read];
-		attotime const start = std::max(now, free);
+		attotime start = std::max(now, free);
+		// a transfer with SDRAM waits for a cache fill that has it
+		u32 const external = cmd[1];
+		bool const sdram = other_bus ? external >= 0x80000000 : (external < 0x20000000 || external >= 0x22000000);
+		bool const system = other_bus;
+		if (sdram)
+			start = std::max(start, m_sdram_fill_end[system]);
 		u8 const type = BIT(cmd[0], 4, 4);
 		if (!other_bus && (kind == 0 || (kind == 3 && !with_z && type >= 2 && type <= 4)))
 		{
@@ -273,6 +297,21 @@ attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command, bo
 		else
 			done = start + m_mpe[mpe]->clocks_to_attotime(cost.base + (cost.per_long * longs + 50) / 100);
 		free = done + m_mpe[mpe]->clocks_to_attotime(cost.recovery + (cost.tail * longs + 50) / 100);
+		if (sdram && longs)
+		{
+			// kept for the cache fills that come while it has the SDRAM
+			unsigned slot = system * SDRAM_USES;
+			for (unsigned i = slot + 1; i < (system + 1) * SDRAM_USES; i++)
+				if (m_sdram_done[i] < m_sdram_done[slot])
+					slot = i;
+			u32 const ticks = m_mpe[mpe]->attotime_to_clocks(done - start);
+			u32 const parts = std::max<u32>(1, (longs + SDRAM_PART[system] - 1) / SDRAM_PART[system]);
+			m_sdram_start[slot] = start;
+			m_sdram_done[slot] = done;
+			m_sdram_part[slot] = std::max<u32>(1, ticks / parts);
+			m_sdram_mpe[slot] = mpe;
+			m_sdram_other_bus[slot] = other_bus;
+		}
 
 		if (!(cmd[0] & DMA_BATCH))
 			break;
@@ -284,6 +323,39 @@ attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command, bo
 		command += size;
 	}
 	return done;
+}
+
+// A cache fill from Main Bus SDRAM, or System Bus SDRAM, at an MPE's time
+// has it: the fill waits for the end of the part of the transfer under way,
+// and the transfer (and those after it on its bus) is put back by the time
+// the fill keeps the SDRAM.  Returns the fill's wait.
+u32 nuon_aries2_device::sdram_fill(u8 mpe, bool system)
+{
+	attotime const now = m_mpe[mpe]->local_time();
+	u32 wait = 0;
+	for (unsigned i = system * SDRAM_USES; i < (system + 1) * SDRAM_USES; i++)
+	{
+		if (!m_sdram_part[i] || now < m_sdram_start[i] || now >= m_sdram_done[i])
+			continue;
+		u32 const into = m_mpe[mpe]->attotime_to_clocks(now - m_sdram_start[i]);
+		u32 const part_wait = m_sdram_part[i] - into % m_sdram_part[i];
+		attotime const boundary = now + m_mpe[mpe]->clocks_to_attotime(part_wait);
+		if (boundary >= m_sdram_done[i])
+		{
+			// in the last part: the fill waits for the transfer to finish
+			wait = std::max<u32>(wait, m_mpe[mpe]->attotime_to_clocks(m_sdram_done[i] - now));
+			continue;
+		}
+		wait = std::max(wait, part_wait);
+		attotime const delay = m_mpe[mpe]->clocks_to_attotime(SDRAM_FILL_HOLD[system]);
+		m_sdram_done[i] += delay;
+		m_mpe[m_sdram_mpe[i]]->dma_delay(m_sdram_other_bus[i], now, delay);
+		attotime &free = m_sdram_other_bus[i] ? m_other_bus_free[m_sdram_mpe[i]] : m_main_bus_free;
+		if (free > now)
+			free += delay;
+	}
+	m_sdram_fill_end[system] = std::max(m_sdram_fill_end[system], now + m_mpe[mpe]->clocks_to_attotime(wait + SDRAM_FILL_BLOCK[system]));
+	return wait;
 }
 
 // an internal address as a bus address: local addresses are the

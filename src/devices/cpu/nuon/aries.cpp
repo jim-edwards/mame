@@ -156,6 +156,7 @@ void nuon_aries2_device::device_add_mconfig(machine_config &config)
 		m_mpe[i]->set_bus_write(*this, FUNC(nuon_aries2_device::bus_write));
 		m_mpe[i]->set_display_fetching(*this, FUNC(nuon_aries2_device::display_fetching));
 		m_mpe[i]->set_display_hold(*this, FUNC(nuon_aries2_device::display_hold));
+		m_mpe[i]->set_sdram_fill(*this, FUNC(nuon_aries2_device::sdram_fill));
 	}
 	for (int i = 1; i < 3; i++)
 	{
@@ -185,6 +186,12 @@ void nuon_aries2_device::other_bus_map(address_map &map)
 void nuon_aries2_device::device_start()
 {
 	save_item(NAME(m_main_bus_free));
+	save_item(NAME(m_sdram_start));
+	save_item(NAME(m_sdram_done));
+	save_item(NAME(m_sdram_part));
+	save_item(NAME(m_sdram_mpe));
+	save_item(NAME(m_sdram_other_bus));
+	save_item(NAME(m_sdram_fill_end));
 	save_item(NAME(m_other_bus_free));
 	save_item(NAME(m_io));
 	save_item(NAME(m_io_packed));
@@ -221,6 +228,12 @@ void nuon_aries2_device::device_start()
 void nuon_aries2_device::device_reset()
 {
 	m_main_bus_free = attotime::zero;
+	std::fill(std::begin(m_sdram_start), std::end(m_sdram_start), attotime::zero);
+	std::fill(std::begin(m_sdram_done), std::end(m_sdram_done), attotime::zero);
+	std::fill(std::begin(m_sdram_part), std::end(m_sdram_part), 0);
+	std::fill(std::begin(m_sdram_mpe), std::end(m_sdram_mpe), 0);
+	std::fill(std::begin(m_sdram_other_bus), std::end(m_sdram_other_bus), false);
+	std::fill(std::begin(m_sdram_fill_end), std::end(m_sdram_fill_end), attotime::zero);
 	std::fill(&m_io[0][0], &m_io[0][0] + IO_UNITS * IO_REGS, 0);
 	std::fill(&m_io_packed[0][0], &m_io_packed[0][0] + IO_UNITS * 64, 0);
 	std::fill(std::begin(m_dmac), std::end(m_dmac), 0);

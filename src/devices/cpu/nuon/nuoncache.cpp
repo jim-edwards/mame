@@ -39,8 +39,9 @@
     costs no more than it would otherwise.  Main Bus SDRAM keeps one row
     open in all, the 1 KB row read last, and a line from it comes 3 ticks
     sooner; an idle bus keeps it open (for at least 1100 ticks), the
-    display's fetches close it.  Of the other users of the bus only the
-    display is counted, not DMA or the other MPEs.  The display's fetches
+    display's fetches close it.  A fill from SDRAM that a DMA transfer has
+    waits for the part of the transfer under way (see sdram_fill in
+    ariesdma.cpp); the other MPEs' fills are not counted.  The display's fetches
     also hold a miss up while a line is displayed, by up to 14 ticks, by
     when in the fetch's 16-tick round it starts (see display_hold in
     ariesvideo.cpp; with the display off every miss takes the time above).
@@ -142,7 +143,7 @@ u32 nuon_mpe_device::dcache_fill(u32 addr, const cache_shape &c)
 		row(victim);
 	}
 	if (line >= 0x80000000)
-		m_stall += FILL_OTHER;
+		m_stall += FILL_OTHER + (m_sdram_fill.isnull() ? 0 : m_sdram_fill(m_number, true));
 	else
 	{
 		bool const open = (line >> 10) == m_dc_open_row
@@ -150,7 +151,9 @@ u32 nuon_mpe_device::dcache_fill(u32 addr, const cache_shape &c)
 		u32 const fill = open ? FILL_MAIN - OPEN_ROW_SAVES : FILL_MAIN;
 		attotime const now = local_time();
 		bool const soon = now < m_dc_fill_end + clocks_to_attotime(HOLD_SOON);
-		u32 const hold = m_display_hold.isnull() ? 0 : m_display_hold(m_number, soon);
+		u32 hold = m_display_hold.isnull() ? 0 : m_display_hold(m_number, soon);
+		if (!m_sdram_fill.isnull())
+			hold += m_sdram_fill(m_number, false);
 		m_stall += fill + hold;
 		m_dc_fill_end = now + clocks_to_attotime(fill + hold);
 	}
@@ -281,6 +284,10 @@ u32 nuon_mpe_device::icache_locate(u32 addr)
 			m_program.write_dword(data + i, local ? m_program.read_dword(line + i) : m_bus_read(line + i));
 		m_program.write_dword(tag_addr, line | TAG_VALID);
 		m_stall += IFILL;
+		// one from SDRAM shares it with the transfers there, as a data fill
+		// does (not measured for instruction fills)
+		if (!local && !m_sdram_fill.isnull() && (line < 0x20000000 || line >= 0x22000000))
+			m_stall += m_sdram_fill(m_number, line >= 0x80000000);
 	}
 	return data + (addr & (c.block - 1));
 }

@@ -85,6 +85,16 @@ public:
 	using display_hold_delegate = device_delegate<u32 (u8 mpe, bool soon)>;
 	template <typename... T> void set_display_hold(T &&... args) { m_display_hold.set(std::forward<T>(args)...); }
 
+	// the ticks a line fill from Main Bus SDRAM (or System Bus SDRAM, with
+	// system) starting at the MPE's time waits for a DMA transfer that has
+	// the SDRAM
+	using sdram_fill_delegate = device_delegate<u32 (u8 mpe, bool system)>;
+	template <typename... T> void set_sdram_fill(T &&... args) { m_sdram_fill.set(std::forward<T>(args)...); }
+
+	// a fill elsewhere has put this MPE's transfers on a bus that finish
+	// after a time back by so long
+	void dma_delay(int bus, const attotime &after, const attotime &delay);
+
 protected:
 	// device_t implementation
 	virtual void device_resolve_objects() override ATTR_COLD;
@@ -351,6 +361,7 @@ private:
 	bus_write_delegate m_bus_write;
 	display_fetching_delegate m_display_fetching;
 	display_hold_delegate m_display_hold;
+	sdram_fill_delegate m_sdram_fill;
 	u32 m_stall;          // ticks the current instruction waits, on top of its own
 	bool m_dc_store_pending;
 	u64 m_dc_store_due;    // the cycle by which the line is in, if nothing touches the cache first

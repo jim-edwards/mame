@@ -77,6 +77,7 @@ nuon_mpe_device::nuon_mpe_device(const machine_config &mconfig, const char *tag,
 	, m_bus_write(*this)
 	, m_display_fetching(*this)
 	, m_display_hold(*this)
+	, m_sdram_fill(*this)
 {
 }
 
@@ -116,6 +117,7 @@ void nuon_mpe_device::device_resolve_objects()
 	m_bus_write.resolve();
 	m_display_fetching.resolve();
 	m_display_hold.resolve();
+	m_sdram_fill.resolve();
 	m_unit_read.resolve();
 	m_unit_write.resolve();
 }
@@ -598,6 +600,16 @@ bool nuon_mpe_device::comm_rx_visible()
 bool nuon_mpe_device::dma_pending(int bus, const attotime &now) const
 {
 	return now < m_dma_taking[bus] || m_dma_active[bus] >= (bus ? 2 : 5);
+}
+
+void nuon_mpe_device::dma_delay(int bus, const attotime &after, const attotime &delay)
+{
+	for (unsigned i = 0; i < m_dma_active[bus]; i++)
+	{
+		attotime &due = m_dma_due[bus][(m_dma_head[bus] + i) % DMA_QUEUE];
+		if (due > after)
+			due += delay;
+	}
 }
 
 // commands finish in order, each when the bus has moved its data

@@ -119,6 +119,7 @@ private:
 	bool display_wide();
 	bool display_band_line(u64 tick);
 	u32 display_hold_at(u64 tick);
+	u32 sdram_fill(u8 mpe, bool system);
 	u32 display_dma_hold(const attotime &start, const attotime &since, u32 bus, u32 longs, bool read);
 	void video_out_write(u32 reg, u32 data);
 	void video_out_write_mode2(u32 packed);
@@ -240,6 +241,17 @@ private:
 
 	// when the Main Bus, and each MPE's Other Bus transfers, are free again
 	attotime m_main_bus_free, m_other_bus_free[4];
+
+	// the last transfers with Main Bus SDRAM and with System Bus SDRAM
+	// (from the Other Bus): who asked, on which bus, when they have the
+	// SDRAM and how long each part of one keeps it; and when the last
+	// cache fill from each is done with it
+	static constexpr unsigned SDRAM_USES = 4;
+	attotime m_sdram_start[2 * SDRAM_USES], m_sdram_done[2 * SDRAM_USES];
+	u32 m_sdram_part[2 * SDRAM_USES];
+	u8 m_sdram_mpe[2 * SDRAM_USES];
+	bool m_sdram_other_bus[2 * SDRAM_USES];
+	attotime m_sdram_fill_end[2];
 
 	u32 m_io[IO_UNITS][IO_REGS];
 	u32 m_io_packed[IO_UNITS][64];   // four-at-a-time writes, by number

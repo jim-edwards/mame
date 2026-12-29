@@ -85,6 +85,11 @@
     gives them (for mode 19, the approximation it describes, which weighs
     every chroma line the same).
 
+    A vidCtrl write takes effect at once on an N501, as here (within 8
+    lines; nuon-probe's vidctl tests, runs 37 and 39): the main channel's
+    fetch stops and starts with it.  The N501's BIOS writes its own value
+    back during the next vertical blanking.
+
     TODO:
     - whether modes 4 to 8 pick the map themselves (the BIOS shows a
       channel's pixel type in mode 1, so it is taken that the type does)
@@ -101,8 +106,6 @@
     - how the fetch holds the Main Bus with 8 or 4-bit pixels, the overlay
       or an MPEG frame (only 16 and 32-bit main channels, 720 pixels wide,
       are measured), and the hold every 8 lines that a 32-bit one adds
-    - a vidCtrl write takes effect at the next field on the player (the
-      display goes off there); here it does at once
 */
 
 #include "emu.h"
