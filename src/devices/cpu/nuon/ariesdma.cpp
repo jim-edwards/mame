@@ -65,13 +65,21 @@
     display_dma_hold in ariesvideo.cpp).  Fitted to nuon-probe on an N501:
     one transfer at a time (dmatick, runs 14 and 15; dmavid and dmaplace,
     runs 28 and 29), back to back (T5, runs 12 and 15), and against
-    another MPE's.  Pixel transfers have their own times, by the
-    longs their pixels fill in MPE memory, fitted to one at a time
-    (pixtick): reads cost more than linear ones to start and less a long,
-    and moving Zs with the pixels costs about 1.7 ticks a long to write
-    and 4.4 to read.  Type 8 seems to cost little more than its fixed
-    time whatever its length (measured to 32 pixels): it is costed by the
-    SDRAM longs it fills, which overstates it.
+    another MPE's.  Pixel transfers of 8, 16 and 32-bit pixels cost what
+    a linear one of as many longs does, a read 4 ticks more and a write a
+    little more a long, and the display holds them up the same way
+    (pixplace, run 30).  The others have their own times, by the longs
+    their pixels fill in MPE memory, fitted to one at a time (pixtick):
+    moving Zs with the pixels costs about 1.7 ticks a long to write and
+    4.4 to read.  Type 8 seems to cost little more than its fixed time
+    whatever its length (measured to 32 pixels): it is costed by the
+    SDRAM longs it fills, which overstates it.  The display does not hold
+    up the Other Bus, and the MPEs all see it the same way (run 30).
+
+    An Other Bus transfer alone is done in 23 or 16 ticks and 1.75 a long
+    (otherplace, run 31, with the runner off the buses: until then other
+    traffic held about half of them up by up to 75 ticks), and the bus
+    stays busy about 40 ticks more, as transfers back to back show.
 
     mdmactl's done counters (see nuon.cpp) count a batch as a read or a
     write by its last command.
@@ -84,8 +92,8 @@
     commands as fast as pending allows.
 
     TODO:
-    - contention from the other units on the buses, and the display's
-      against pixel transfers and on the Other Bus
+    - contention from the other units on the buses, such as MPE cache
+      fills on the Other Bus
     - linear Main Bus transfers a little over 100 ticks slower than the
       rest now and then, in the picture
     - pixel transfer timing on a busy bus (one at a time was measured),
@@ -111,21 +119,23 @@ namespace {
 
 // a transfer's cost in MPE ticks: base + per_long * longs / 100 until the
 // MPE sees it done (but see dma_request for linear Main Bus transfers), and
-// the bus busy DMA_RECOVERY + tail * longs / 100 more
-struct dma_cost { u32 base, per_long, tail; };
-u32 const DMA_RECOVERY = 13;
+// the bus busy recovery + tail * longs / 100 more
+struct dma_cost { u32 base, per_long, tail, recovery; };
 // a Main Bus linear transfer's ticks before it has the bus
 u32 const MAIN_READ_LATENCY = 8, MAIN_WRITE_LATENCY = 4;
+// a pixel read's ticks more than a linear one of as many longs
+u32 const PIXEL_READ_EXTRA = 4;
 dma_cost const DMA_COST[2][2] = {
-	{ { 14, 102, 103 }, { 26, 141, 50 } },  // Main Bus: write, read
-	{ { 43, 171, 48 }, { 47, 173, 32 } } }; // Other Bus: write, read
+	{ { 14, 102, 103, 13 }, { 26, 141, 50, 13 } },  // Main Bus: write, read
+	{ { 17, 175, 44, 39 }, { 24, 175, 30, 36 } } }; // Other Bus: write, read
 
-// a pixel transfer's, by the longs of MPE memory its pixels fill: those
-// moving Zs with their pixels take longer (the bus tails are the linear
-// transfers', unmeasured)
+// a pixel transfer's, by the longs of MPE memory its pixels fill, but for
+// 8, 16 and 32-bit pixels alone (see dma_request): those moving Zs with
+// their pixels take longer (the bus tails are the linear transfers',
+// unmeasured)
 dma_cost const DMA_PIXEL_COST[2][2] = {
-	{ { 17, 105, 103 }, { 32, 100, 50 } },  // write, read
-	{ { 8, 165, 103 }, { 14, 435, 50 } } }; // with Z: write, read
+	{ { 17, 105, 103, 13 }, { 32, 100, 50, 13 } },  // write, read
+	{ { 8, 165, 103, 13 }, { 14, 435, 50, 13 } } }; // with Z: write, read
 
 enum : u32
 {
@@ -218,7 +228,8 @@ attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command, bo
 		u32 size = 16;
 		bool with_z = false;
 		read = cmd[0] & DMA_READ;
-		switch (BIT(cmd[0], 14, 2))
+		u8 const kind = BIT(cmd[0], 14, 2);
+		switch (kind)
 		{
 		case 0:
 			longs = dma_linear(mpe, other_bus, cmd);
@@ -234,27 +245,33 @@ attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command, bo
 				longs = dma_pixel(mpe, cmd, command, size, with_z);
 			break;
 		default:
-			LOGDMA("MPE %d: DMA command type %d not emulated (%08x %08x %08x %08x)\n", mpe, BIT(cmd[0], 14, 2),
+			LOGDMA("MPE %d: DMA command type %d not emulated (%08x %08x %08x %08x)\n", mpe, kind,
 					cmd[0], cmd[1], cmd[2], cmd[3]);
 			break;
 		}
 
 		// the data moves now; the MPE sees the transfer finish when the bus
 		// would have, after the ones before it
-		dma_cost const &cost = BIT(cmd[0], 14, 2) == 3 ? DMA_PIXEL_COST[with_z][read] : DMA_COST[other_bus][read];
+		dma_cost const &cost = kind == 3 ? DMA_PIXEL_COST[with_z][read] : DMA_COST[other_bus][read];
 		attotime const start = std::max(now, free);
-		if (!other_bus && BIT(cmd[0], 14, 2) == 0)
+		u8 const type = BIT(cmd[0], 4, 4);
+		if (!other_bus && (kind == 0 || (kind == 3 && !with_z && type >= 2 && type <= 4)))
 		{
-			// a Main Bus linear transfer, and the display's part in it
-			u32 const ticks = (read
-					? std::min(2540 + 200 * longs, 3040 + 75 * longs)
-					: std::max(1720U, 1575 + 81 * longs)) / 100;
+			// a Main Bus linear transfer, or a pixel one of 8, 16 or 32-bit
+			// pixels, and the display's part in it
+			u32 ticks;
+			if (read)
+				ticks = std::min(2540 + 200 * longs, 3040 + 75 * longs) / 100 + (kind == 3 ? PIXEL_READ_EXTRA : 0);
+			else if (kind == 3)
+				ticks = std::max(1820U, 1600 + 90 * longs) / 100;
+			else
+				ticks = std::max(1720U, 1575 + 81 * longs) / 100;
 			u32 const bus = ticks - (read ? MAIN_READ_LATENCY : MAIN_WRITE_LATENCY);
 			done = start + m_mpe[mpe]->clocks_to_attotime(ticks + display_dma_hold(start, bus, longs, read));
 		}
 		else
 			done = start + m_mpe[mpe]->clocks_to_attotime(cost.base + (cost.per_long * longs + 50) / 100);
-		free = done + m_mpe[mpe]->clocks_to_attotime(DMA_RECOVERY + (cost.tail * longs + 50) / 100);
+		free = done + m_mpe[mpe]->clocks_to_attotime(cost.recovery + (cost.tail * longs + 50) / 100);
 
 		if (!(cmd[0] & DMA_BATCH))
 			break;
