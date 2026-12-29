@@ -323,6 +323,9 @@ u32 nuon_mpe_device::ctl_read(u16 slot)
 	case CTL_PCROUTE:
 	case CTL_PCEXEC:
 		return m_pc;
+	case CTL_ODMACPTR:
+		// only the command's address within MPE space (bits 22-4) reads back
+		return m_ctl[slot] & 0x007ffff0;
 	default:
 		if (slot >= CTL_R0 && slot < CTL_R0 + 32)
 			return m_r[slot - CTL_R0];
@@ -469,8 +472,24 @@ void nuon_mpe_device::ctl_write(u16 slot, u32 data)
 
 u32 nuon_mpe_device::ctlreg_r(offs_t offset)
 {
-	if ((offset >> 2) == CTL_CONFIG)
+	// slots with no register of their own: an N501's MPEs read the
+	// configuration slot at 20500700-205007df and through 20500900-20500fef
+	// (but for 20500f00-20500f3f, which hold an undocumented state of four
+	// groups of three longs), and the DMA controllers' pair of registers
+	// over their 256 bytes
+	u16 slot = offset >> 2;
+	if ((slot >= 0x70 && slot < CTL_COMMINFO) || (slot >= 0x90 && slot < 0xf0) || (slot >= 0xf4 && slot < CTL_CONFIG))
+		slot = CTL_CONFIG;
+	else if ((slot & 0xf0) == CTL_ODMACTL || (slot & 0xf0) == CTL_MDMACTL)
+		slot &= 0xf1;
+	offset = (slot << 2) | (offset & 3);
+	if (slot == CTL_CONFIG)
+	{
+		// MPEs without caches read no cache controls
+		if (!m_tag_size && (offset & 2))
+			return 0;
 		return m_config[offset & 3];
+	}
 	if ((offset >> 2) == CTL_COMMXMIT)
 		return m_comm_tx[offset & 3];
 	if ((offset >> 2) == CTL_COMMRECV)
