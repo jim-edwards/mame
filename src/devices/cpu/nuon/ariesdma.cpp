@@ -60,13 +60,14 @@
     Transfers on the Main Bus wait for each other's, whichever MPE asked;
     on the Other Bus they wait only for the same MPE's.  A linear Main Bus
     transfer takes the time it does with the display off, measured to the
-    tick (nuon-probe's dmavid tests); in a line of the picture the
-    display's fetches then hold it up, a long one to twice that time (see
-    display_dma_hold in ariesvideo.cpp).  Fitted to nuon-probe on an N501:
+    tick (nuon-probe's dmavid tests); with the display on a read takes 3
+    ticks more to open the SDRAM row its fetches closed, and in a line of
+    the picture the fetches hold a transfer up, a long one to twice that
+    time with 32-bit pixels (see display_dma_hold in ariesvideo.cpp).  Fitted to nuon-probe on an N501:
     one transfer at a time (dmatick, runs 14 and 15; dmavid and dmaplace,
     runs 28 and 29), back to back (T5, runs 12 and 15), and against
     another MPE's.  Pixel transfers of 8, 16 and 32-bit pixels cost what
-    a linear one of as many longs does, a read 4 ticks more and a write a
+    a linear one of as many longs does, a read a tick more and a write a
     little more a long, and the display holds them up the same way
     (pixplace, run 30).  The others have their own times, by the longs
     their pixels fill in MPE memory, fitted to one at a time (pixtick):
@@ -124,7 +125,7 @@ struct dma_cost { u32 base, per_long, tail, recovery; };
 // a Main Bus linear transfer's ticks before it has the bus
 u32 const MAIN_READ_LATENCY = 8, MAIN_WRITE_LATENCY = 4;
 // a pixel read's ticks more than a linear one of as many longs
-u32 const PIXEL_READ_EXTRA = 4;
+u32 const PIXEL_READ_EXTRA = 1;
 dma_cost const DMA_COST[2][2] = {
 	{ { 14, 102, 103, 13 }, { 26, 141, 50, 13 } },  // Main Bus: write, read
 	{ { 17, 175, 44, 39 }, { 24, 175, 30, 36 } } }; // Other Bus: write, read
@@ -267,7 +268,7 @@ attotime nuon_aries2_device::dma_request(u8 mpe, bool other_bus, u32 command, bo
 			else
 				ticks = std::max(1720U, 1575 + 81 * longs) / 100;
 			u32 const bus = ticks - (read ? MAIN_READ_LATENCY : MAIN_WRITE_LATENCY);
-			done = start + m_mpe[mpe]->clocks_to_attotime(ticks + display_dma_hold(start, bus, longs, read));
+			done = start + m_mpe[mpe]->clocks_to_attotime(ticks + display_dma_hold(start, free, bus, longs, read));
 		}
 		else
 			done = start + m_mpe[mpe]->clocks_to_attotime(cost.base + (cost.per_long * longs + 50) / 100);

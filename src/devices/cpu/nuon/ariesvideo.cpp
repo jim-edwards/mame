@@ -98,8 +98,9 @@
       count from the picture's left edge), more than one highlight band
       in a field, the FIFO registers
     - screen timing from the video registers
-    - how the fetch holds the Main Bus with 32-bit pixels, the overlay or
-      an MPEG frame (only a 16-bit main channel is measured)
+    - how the fetch holds the Main Bus with 8 or 4-bit pixels, the overlay
+      or an MPEG frame (only 16 and 32-bit main channels, 720 pixels wide,
+      are measured), and the hold every 8 lines that a 32-bit one adds
     - a vidCtrl write takes effect at the next field on the player (the
       display goes off there); here it does at once
 */
@@ -182,13 +183,19 @@ constexpr u32 ACTIVE_VSTART = 0x17;
 constexpr u32 FETCH_FROM = 16;
 constexpr u32 FETCH_TO = 2872;
 
+// how often a fetch of the display's falls due, with 16-bit and 32-bit
+// pixels, and the tick of the round it does
+constexpr u32 FETCH_DUE_EVERY[2] = { 32, 16 }, FETCH_DUE_AT = 8;
+
 // against a Main Bus transfer: the longs it moves before the display can
-// have the bus, how often a fetch of the display's falls due (and the tick
-// of the round it does), how many it can put off without catching up, and
-// the ticks it then takes for those it put off, as a base and a fetch, for
-// a write and a read
-constexpr u32 DMA_CHUNK = 32;
-constexpr u32 FETCH_DUE_EVERY = 16, FETCH_DUE_AT = 8, FETCH_SLACK = 1;
+// have the bus (with 16-bit and 32-bit pixels), how many fetches it can put
+// off without catching up, and the ticks it then takes for those it put
+// off, as a base and a fetch, for a write and a read
+constexpr u32 DMA_CHUNK[2] = { 24, 32 };
+constexpr u32 FETCH_SLACK = 1;
+// the ticks a read takes to open the SDRAM row the display's fetches have
+// closed since the bus was last free, in blanking as in the picture
+constexpr u32 READ_ROW_CLOSED = 3;
 constexpr u32 CATCH_UP_BASE[2] = { 8, 4 }, CATCH_UP_FETCH[2] = { 8, 10 };
 
 // the register each mode 2 number writes (mode 1 address), or ~0 for
@@ -281,12 +288,13 @@ bool nuon_aries2_device::display_fetching(u8 mpe, const attotime &since)
 
 // The ticks a Main Bus line fill starting at an MPE's time waits for the
 // display.  In a line of the picture the main channel's fetch takes the bus
-// every 16 ticks, from a little after the window starts to a little before
-// it ends, and a fill waits for it as this table has, by its start's tick
-// from the window's start; every fourth fetch holds a fill 3 ticks longer.
-// Measured with a 16-bit picture 720 pixels wide (nuon-probe's vidmap
-// tests), leaving out the first 60 ticks or so, where the fetch takes the
-// bus more often.
+// every 16 ticks with 32-bit pixels and every 32 with 16-bit ones, from a
+// little after the window starts to a little before it ends, and a fill
+// waits for it as these tables have, by its start's tick from the window's
+// start; one fetch in 64 ticks holds a fill about 3 ticks longer (with
+// 16-bit pixels, about half the time).  Measured with pictures 720 pixels
+// wide (nuon-probe's vidmap tests, runs 19 and 34), leaving out the first
+// 60 ticks or so, where the fetch takes the bus more often.
 u32 nuon_aries2_device::display_hold(u8 mpe)
 {
 	return display_hold_at(m_mpe[mpe]->local_time().as_ticks(clock() / 2));
@@ -307,35 +315,54 @@ bool nuon_aries2_device::display_window(u64 tick, u32 &h)
 			&& h >= ACTIVE_HSTART + FETCH_FROM && h < ACTIVE_HSTART + FETCH_TO;
 }
 
+// whether the main channel's pixels are 32-bit (MPEG frames and other
+// sizes are taken to be fetched as 16-bit ones are)
+bool nuon_aries2_device::display_wide()
+{
+	u32 const type = BIT(m_dmac_channel[0][CHANNEL_FIELD], CHANNEL_TYPE, 4);
+	return BIT(vdg(VID_CTRL), CTRL_MAIN_MODE + 4) == 0 && (type == 4 || type == 6);
+}
+
 u32 nuon_aries2_device::display_hold_at(u64 tick)
 {
-	static u8 const hold[64] = {
-		0, 0, 14, 11, 6, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0,
-		0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
-		0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
-		0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0 };
+	static u8 const hold[2][64] = {
+		{
+			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 14, 8, 3, 9, 8, 7, 6, 5, 4, 3, 2, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0 },
+		{
+			0, 0, 14, 11, 6, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0,
+			0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
+			0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0,
+			0, 0, 14, 8, 3, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0 } };
 	u32 h;
 	if (!display_window(tick, h))
 		return 0;
-	return hold[(h - ACTIVE_HSTART) % 64];
+	return hold[display_wide()][(h - ACTIVE_HSTART) % 64];
 }
 
 // The ticks the display adds to a Main Bus transfer of so many longs that
-// has the bus for so many ticks from a time.  A read waits for a fetch
-// under way, as a cache fill does.  Then the transfer keeps the bus for
-// each 32 longs while the display's fetches that fall due wait; between
-// one 32 and the next the display has the bus for all but one of those
-// it has put off, and for those that fall due while it does.  So a long
-// transfer in the picture takes up to twice as long as in blanking
-// (nuon-probe's dmaplace tests).
-u32 nuon_aries2_device::display_dma_hold(const attotime &start, u32 bus, u32 longs, bool read)
+// has the bus for so many ticks from a time, the bus having been free
+// since another.  A read waits for a fetch under way, as a cache fill
+// does, and opens the SDRAM row again if the display has fetched since.
+// Then the transfer keeps the bus for each 32 longs (24 with 16-bit
+// pixels) while the display's fetches that fall due wait; between one
+// part and the next the display has the bus for all but one of those it
+// has put off, and for those that fall due while it does.  So a long
+// transfer in the picture takes up to twice as long as in blanking with
+// 32-bit pixels, and up to 1.4 times with 16-bit ones (nuon-probe's
+// dmaplace tests, runs 29 and 34).
+u32 nuon_aries2_device::display_dma_hold(const attotime &start, const attotime &since, u32 bus, u32 longs, bool read)
 {
 	if (!BIT(vdg(VID_CTRL), CTRL_MAIN_ON))
 		return 0;
 	u64 const hlen = video_hlen();
+	bool const wide = display_wide();
+	u32 const every = FETCH_DUE_EVERY[wide], chunk = DMA_CHUNK[wide];
 	// the display's fetches that fall due after one tick, up to and with
-	// another: every 16 ticks from the window's start, in the picture
-	auto const due = [this, hlen] (u64 after, u64 upto)
+	// another: every 16 or 32 ticks from the window's start, in the picture
+	auto const due = [this, hlen, every] (u64 after, u64 upto)
 	{
 		u32 n = 0;
 		for (u64 f = after + 1; f <= upto; )
@@ -347,14 +374,14 @@ u32 nuon_aries2_device::display_dma_hold(const attotime &start, u32 bus, u32 lon
 				f += (h < ACTIVE_HSTART + FETCH_FROM ? 0 : hlen) + ACTIVE_HSTART + FETCH_FROM - h;
 				continue;
 			}
-			u32 const wait = (FETCH_DUE_EVERY - (h - ACTIVE_HSTART - FETCH_DUE_AT) % FETCH_DUE_EVERY) % FETCH_DUE_EVERY;
+			u32 const wait = (every - (h - ACTIVE_HSTART - FETCH_DUE_AT) % every) % every;
 			if (wait)
 			{
 				f += wait;
 				continue;
 			}
 			n++;
-			f += FETCH_DUE_EVERY;
+			f += every;
 		}
 		return n;
 	};
@@ -362,8 +389,13 @@ u32 nuon_aries2_device::display_dma_hold(const attotime &start, u32 bus, u32 lon
 	u64 const from = start.as_ticks(clock() / 2);
 	u64 t = from;
 	if (read)
-		t += display_hold_at(t);
-	u32 const chunks = std::max<u32>(1, (longs + DMA_CHUNK - 1) / DMA_CHUNK);
+	{
+		// the row is closed if the display has fetched since the bus was
+		// last free
+		u64 const last = std::min(since.as_ticks(clock() / 2), from);
+		t += display_hold_at(t) + (from - last >= hlen || due(last, from) ? READ_ROW_CLOSED : 0);
+	}
+	u32 const chunks = std::max<u32>(1, (longs + chunk - 1) / chunk);
 	u32 put_off = 0;
 	for (u32 i = 0; i < chunks; i++)
 	{
