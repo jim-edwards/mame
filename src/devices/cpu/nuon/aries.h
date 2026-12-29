@@ -114,9 +114,10 @@ private:
 	// the video output unit (ariesvideo.cpp)
 	u32 video_out_read(u8 from, u32 reg);
 	bool display_fetching(u8 mpe, const attotime &since);
-	u32 display_hold(u8 mpe);
+	u32 display_hold(u8 mpe, bool soon);
 	bool display_window(u64 tick, u32 &h);
 	bool display_wide();
+	bool display_band_line(u64 tick);
 	u32 display_hold_at(u64 tick);
 	u32 display_dma_hold(const attotime &start, const attotime &since, u32 bus, u32 longs, bool read);
 	void video_out_write(u32 reg, u32 data);

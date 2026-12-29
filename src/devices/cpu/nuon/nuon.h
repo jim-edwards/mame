@@ -82,7 +82,7 @@ public:
 
 	// the ticks a Main Bus line fill starting at the MPE's time waits for
 	// the display's fetches
-	using display_hold_delegate = device_delegate<u32 (u8 mpe)>;
+	using display_hold_delegate = device_delegate<u32 (u8 mpe, bool soon)>;
 	template <typename... T> void set_display_hold(T &&... args) { m_display_hold.set(std::forward<T>(args)...); }
 
 protected:

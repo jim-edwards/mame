@@ -47,7 +47,9 @@
     A miss that starts within 22 ticks of the last fill's end is held for
     at most 10: without that, back-to-back misses settle at one place in
     the round and are held 7 ticks each on average, where the player's
-    are held 1 to 2 (nuon-probe's vidk tests).
+    are held 1 to 2 (nuon-probe's vidk tests).  In the lines where a 32-bit
+    picture's fetch does more, misses are held up more, back-to-back ones
+    by about 22 ticks each.
 
     TODO:
     - misses one after another: on the player the time of a run of them
@@ -55,8 +57,6 @@
       tick, and the hold a miss gets depends on more than the last miss:
       the player's display seems to put off a fetch that finds the bus
       busy, which a table by place cannot show
-    - the player is held up once every 8 lines, for 50 to 190 ticks, by
-      something MAME does not have
 */
 
 #include "emu.h"
@@ -77,9 +77,8 @@ constexpr u32 OPEN_ROW_SAVES = 3;
 constexpr u32 WRITEBACK_32 = 14;
 constexpr u32 IFILL = 63;
 // a Main Bus fill that starts this soon after the last one ended is held by
-// the display for at most this long
+// the display less (see display_hold in ariesvideo.cpp)
 constexpr u32 HOLD_SOON = 22;
-constexpr u32 HOLD_SOON_MAX = 10;
 
 } // anonymous namespace
 
@@ -149,10 +148,9 @@ u32 nuon_mpe_device::dcache_fill(u32 addr, const cache_shape &c)
 		bool const open = (line >> 10) == m_dc_open_row
 				&& (m_display_fetching.isnull() || !m_display_fetching(m_number, m_dc_row_opened));
 		u32 const fill = open ? FILL_MAIN - OPEN_ROW_SAVES : FILL_MAIN;
-		u32 hold = m_display_hold.isnull() ? 0 : m_display_hold(m_number);
 		attotime const now = local_time();
-		if (now < m_dc_fill_end + clocks_to_attotime(HOLD_SOON))
-			hold = std::min(hold, HOLD_SOON_MAX);
+		bool const soon = now < m_dc_fill_end + clocks_to_attotime(HOLD_SOON);
+		u32 const hold = m_display_hold.isnull() ? 0 : m_display_hold(m_number, soon);
 		m_stall += fill + hold;
 		m_dc_fill_end = now + clocks_to_attotime(fill + hold);
 	}

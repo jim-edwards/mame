@@ -190,13 +190,22 @@ constexpr u32 FETCH_DUE_EVERY[2] = { 32, 16 }, FETCH_DUE_AT = 8;
 // against a Main Bus transfer: the longs it moves before the display can
 // have the bus (with 16-bit and 32-bit pixels), how many fetches it can put
 // off without catching up, and the ticks it then takes for those it put
-// off, as a base and a fetch, for a write and a read
+// off, as a base and tenths of a tick a fetch, for a write and a read
 constexpr u32 DMA_CHUNK[2] = { 24, 32 };
 constexpr u32 FETCH_SLACK = 1;
 // the ticks a read takes to open the SDRAM row the display's fetches have
 // closed since the bus was last free, in blanking as in the picture
 constexpr u32 READ_ROW_CLOSED = 3;
-constexpr u32 CATCH_UP_BASE[2] = { 8, 4 }, CATCH_UP_FETCH[2] = { 8, 10 };
+constexpr u32 CATCH_UP_BASE[2] = { 8, 4 }, CATCH_UP_FETCH[2] = { 80, 95 };
+// and the ticks more it takes in a line where it fetches more (see
+// display_band_line)
+constexpr u32 BAND_CATCH_UP = 10;
+
+// the most a cache fill soon after another waits for the display, and what
+// a fill waits more in a line where the display fetches more, alone and
+// soon after another
+constexpr u32 HOLD_SOON_MAX = 10;
+constexpr u32 BAND_MISS = 4, BAND_MISS_SOON = 22;
 
 // the register each mode 2 number writes (mode 1 address), or ~0 for
 // numbers with no register; 0x01 and 0x03 are the second parts of
@@ -295,9 +304,18 @@ bool nuon_aries2_device::display_fetching(u8 mpe, const attotime &since)
 // 16-bit pixels, about half the time).  Measured with pictures 720 pixels
 // wide (nuon-probe's vidmap tests, runs 19 and 34), leaving out the first
 // 60 ticks or so, where the fetch takes the bus more often.
-u32 nuon_aries2_device::display_hold(u8 mpe)
+// A fill soon after the last one (see nuoncache.cpp) is held at most
+// HOLD_SOON_MAX, and in a line where the fetch does more (see
+// display_band_line) BAND_MISS more, or BAND_MISS_SOON soon after another.
+u32 nuon_aries2_device::display_hold(u8 mpe, bool soon)
 {
-	return display_hold_at(m_mpe[mpe]->local_time().as_ticks(clock() / 2));
+	u64 const tick = m_mpe[mpe]->local_time().as_ticks(clock() / 2);
+	u32 hold = display_hold_at(tick);
+	if (soon)
+		hold = std::min(hold, HOLD_SOON_MAX);
+	if (display_wide() && display_band_line(tick))
+		hold += soon ? BAND_MISS_SOON : BAND_MISS;
+	return hold;
 }
 
 // whether the main channel's fetch has the bus at a tick, and the tick of
@@ -321,6 +339,26 @@ bool nuon_aries2_device::display_wide()
 {
 	u32 const type = BIT(m_dmac_channel[0][CHANNEL_FIELD], CHANNEL_TYPE, 4);
 	return BIT(vdg(VID_CTRL), CTRL_MAIN_MODE + 4) == 0 && (type == 4 || type == 6);
+}
+
+// Whether a line is one of those in which the main channel fetches more
+// than its usual 16 bytes every 16 ticks: on an N501 with a 32-bit frame
+// map in clusters, shown a field at a time through the 2-tap filter, one
+// line in 8 of the second field (picture lines 7, 15, ...), whose two taps
+// fall in two bands of 16 map lines (nuon-probe's dmaline tests, run 35).
+// Other maps are taken to have none.
+bool nuon_aries2_device::display_band_line(u64 tick)
+{
+	u32 const *const dmac = m_dmac_channel[0];
+	if (BIT(dmac[CHANNEL_COLUMNS], 13, 3) != 2 || BIT(dmac[CHANNEL_FIELD], 20, 2) != 2 || !BIT(dmac[CHANNEL_FIELD], 14))
+		return false;
+	u64 const hlen = video_hlen();
+	u32 const vlen = video_vlen(), field_lines = (vlen + 1) / 2;
+	u32 const l = (tick / hlen) % vlen;
+	if (l < field_lines + ACTIVE_VSTART)
+		return false;
+	u32 const line = l - field_lines - ACTIVE_VSTART;
+	return (2 * line + 2) % 16 == 0;
 }
 
 u32 nuon_aries2_device::display_hold_at(u64 tick)
@@ -410,7 +448,9 @@ u32 nuon_aries2_device::display_dma_hold(const attotime &start, const attotime &
 			u32 fetches = owed, took;
 			for (;;)
 			{
-				took = CATCH_UP_BASE[read] + CATCH_UP_FETCH[read] * fetches;
+				took = CATCH_UP_BASE[read] + CATCH_UP_FETCH[read] * fetches / 10;
+				if (wide && display_band_line(t))
+					took += BAND_CATCH_UP;
 				u32 const all = owed + due(t, t + took);
 				if (all == fetches)
 					break;
